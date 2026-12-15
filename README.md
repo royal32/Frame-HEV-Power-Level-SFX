@@ -336,10 +336,9 @@ downloads and uses verified files already on the Frame. See
 ## Development and releases
 
 Tested on SteamOS 0.4.3, variant `vr`, build `20260930.6234839`. Physical
-single-press announcements and double-press sleep were confirmed for this
-fork's defaults; virtual-input runs cover the reversed upstream mapping too.
-The Windows installer is provided, but has not yet been run end-to-end on
-Windows.
+single-press announcement was confirmed for this fork's defaults; virtual-input
+runs cover the full fork mapping and the reversed upstream mapping. The Windows
+installer is provided, but has not yet been run end-to-end on Windows.
 
 ```sh
 python3 -m unittest discover -s tests -v
