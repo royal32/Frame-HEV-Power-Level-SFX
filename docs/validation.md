@@ -241,3 +241,76 @@ Validated on the development Deck and the Frame on December 15, 2026.
 - Not yet checked: a real Frame install/update with action flags, and physical
   power-button presses using custom bindings. The release version was not bumped
   and no package was published.
+
+## Battery thresholds and panel (v0.2.0)
+
+Tested on the Frame on November 2, 2026, SteamOS 0.4.3, aarch64.
+
+- All 111 tests pass. New coverage: threshold parsing, arming on the first
+  reading, one announcement per level per discharge, re-arming two points
+  above a level, charging crossings that stay armed, a poll that passes
+  several levels, the monitor's failure handling, kernel/SteamVR/lowest gauge
+  selection, settings validation and in-place rendering, the updater's version,
+  checksum, extraction, and JSON paths, and the uninstaller's full surface.
+- The installed service armed at the live reading and logged
+  `thresholds armed at percent=... levels=20,10,5`. At 20% it logged
+  `threshold=20 percent=17 source=kernel action=announce` followed by
+  `power_level_is seventeen percent`; the poll caught the level at 17 because
+  the battery was draining quickly. A manual announcement and a physical
+  double tap were user-confirmed. The 20% sound itself was not heard, while
+  SteamVR was re-initialising its audio device.
+- SteamVR's HMD percentage read 50-54% while UPower and the kernel read 46-49%
+  in the same checks. Thresholds therefore follow the kernel gauge by default;
+  `steamvr` matches Steam's display and `lowest` reads both.
+- Idle measurement with `tools/measure_idle.py --seconds 60` on a virtual
+  button: 0 CPU seconds, 0% of one core, 0 context switches, 4 threads. The
+  fourth thread is the threshold poller; with the kernel gauge it wakes only
+  every 120 seconds. `steamvr` and `lowest` add one OpenVR probe child per poll.
+- The panel was checked headlessly: battery and source labels, service switch
+  stop and start, the settings dialog and its save against a temporary
+  settings file, and the update check (installed 0.2.0 against upstream 0.1.2).
+- Not verified: a threshold announcement heard end to end; the FrameDrop
+  package for this fork (needs a Windows PC); graphical uninstall on a live
+  desktop.
+
+### Polling cost
+
+Measured on the Frame on November 2, 2026 with the installed code:
+
+- A kernel read is a sysfs scan: 0.9 ms of CPU per poll. At the 120 s default
+  that is under 0.001% of one core; at 30 s it is under 0.003%.
+- A SteamVR probe is a short-lived Python process: 115 ms CPU and 139 ms wall
+  on average. `auto`, `steamvr`, and `lowest` spawn one per threshold poll.
+  At 120 s that is 3.5 CPU-seconds per hour (0.1% of one core); at 30 s it is
+  13.8 CPU-seconds per hour (0.38%). The kernel default never spawns it.
+- The panel reads both gauges in one pass, so a 30 s refresh costs one probe
+  while the window is open, not two.
+- The threshold thread adds one wakeup per interval and no measurable CPU when
+  polling the kernel: `tools/measure_idle.py --seconds 60` reports 0 CPU
+  seconds and 0 context switches with four threads.
+
+The 50% level fired at exactly 50% at 16:57:19 on November 2, `source=kernel`,
+five minutes after a restart at 56% armed it.
+
+With the interval at 120 s, the 50% level fired at 49% at 17:55:37 on November
+2, after arming at 53%. The poll landed one point below the level and still
+announced it.
+
+## Combined gesture bindings and fork features
+
+Validated on the Deck and the Frame on December 15, 2026.
+
+- Merged the `variablefate` fork's 0.2.0 features — automatic thresholds, the
+  status panel, update checks, uninstaller, and release packaging — with the
+  customizable gesture bindings.
+- All 135 Python tests pass on both hosts. Installer coverage includes action
+  merging and rollback alongside the panel, menu, updater, and uninstall paths.
+- `tools/smoke_input.py` passed on the Frame with the fork defaults: single tap
+  announced, double tap selected sleep, and hold selected the power menu. The
+  private-bus aux resume smoke test also passed.
+- Automatic threshold announcements dispatch the `announce` action directly,
+  so they do not depend on, or get remapped by, the configured power gestures.
+- Source and FrameDrop release builds include the panel, updater, desktop entry,
+  and icon. The FrameDrop manifest points at this fork's releases by default.
+- Not yet checked: a live Frame install or update of the combined branch,
+  physical power-button presses with custom bindings, and a published release.

@@ -10,3 +10,12 @@ FRAME_HEV_LONG_HOLD_MS=1000
 FRAME_HEV_SINGLE_ACTION=announce
 FRAME_HEV_DOUBLE_ACTION=sleep
 FRAME_HEV_LONG_ACTION=power-menu
+# Announce automatically while discharging as the battery passes these levels.
+# Comma-separated percentages, or "off". Each level speaks once per discharge.
+FRAME_HEV_THRESHOLDS=20,10,5
+# Seconds between battery checks for those automatic announcements.
+FRAME_HEV_THRESHOLD_POLL=120
+# Which gauge to follow: kernel (the OS level the headset shuts down on),
+# steamvr (the percentage Steam displays), auto (SteamVR, then kernel), or
+# lowest (read both, take the lower one so warnings are never late).
+FRAME_HEV_BATTERY_SOURCE=kernel

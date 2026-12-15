@@ -2,10 +2,13 @@ import importlib.util
 import ctypes
 import io
 import json
+import os
 from pathlib import Path
+import socket
 import tempfile
 import subprocess
 from types import SimpleNamespace
+import time
 import unittest
 from unittest import mock
 import wave
@@ -206,6 +209,12 @@ class BatteryTests(unittest.TestCase):
 
 
 class SteamVRBatteryTests(unittest.TestCase):
+    def setUp(self):
+        # These tests exercise SteamVR's gauge; the default is the kernel gauge.
+        patcher = mock.patch.dict(os.environ, {"FRAME_HEV_BATTERY_SOURCE": "steamvr"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def library(self, fraction=0.45, *, init_error=0, property_error=0, interface_error=0):
         error_pointer = ctypes.POINTER(ctypes.c_int)
         def initialize(error, application):
@@ -276,19 +285,80 @@ class SteamVRBatteryTests(unittest.TestCase):
             self.assertTrue(query.call_args.kwargs["check"])
             kernel.assert_not_called()
 
+    def test_default_source_follows_the_kernel_gauge(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FRAME_HEV_BATTERY_SOURCE", None)
+            with (mock.patch.object(hev, "read_sysfs_battery", return_value=(Path("/battery"), 46)) as kernel,
+                  mock.patch.object(hev.subprocess, "run") as query):
+                self.assertEqual(hev.read_battery(), (Path("/battery"), 46))
+                kernel.assert_called_once()
+                query.assert_not_called()
+
+    def test_explicit_source_overrides_the_setting(self):
+        with mock.patch.object(hev, "read_sysfs_battery", return_value=(Path("/battery"), 46)) as kernel:
+            self.assertEqual(hev.read_battery(source="kernel"), (Path("/battery"), 46))
+            kernel.assert_called_once()
+        with (mock.patch.object(hev.subprocess, "run",
+                                return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps({"percent": 50}))),
+              mock.patch.object(hev, "read_sysfs_battery", return_value=(Path("/battery"), 46))):
+            self.assertEqual(hev.read_battery(source="steamvr"), ("openvr:hmd", 50))
+
+    def test_unknown_source_is_rejected(self):
+        with self.assertRaises(ValueError):
+            hev.read_battery(source="upower")
+
+    def test_lowest_source_takes_the_lesser_gauge(self):
+        with (mock.patch.object(hev.subprocess, "run",
+                                return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps({"percent": 50}))),
+              mock.patch.object(hev, "read_sysfs_battery", return_value=(Path("/battery"), 46))):
+            self.assertEqual(hev.read_battery(source="lowest"), (Path("/battery"), 46))
+        with (mock.patch.object(hev.subprocess, "run",
+                                return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps({"percent": 40}))),
+              mock.patch.object(hev, "read_sysfs_battery", return_value=(Path("/battery"), 46))):
+            self.assertEqual(hev.read_battery(source="lowest"), ("openvr:hmd", 40))
+        with (mock.patch.object(hev.subprocess, "run", side_effect=OSError("missing")),
+              mock.patch.object(hev, "read_sysfs_battery", return_value=(Path("/battery"), 46)),
+              self.assertLogs("frame-hev", level="WARNING")):
+            self.assertEqual(hev.read_battery(source="lowest"), (Path("/battery"), 46))
+
     def test_probe_timeout_or_crash_falls_back_without_interrupting_button_handling(self):
         for error in (subprocess.TimeoutExpired("probe", 2), subprocess.CalledProcessError(-11, "probe"), OSError("missing")):
             with (self.subTest(error=type(error)), mock.patch.object(hev.subprocess, "run", side_effect=error),
                   mock.patch.object(hev, "read_sysfs_battery", return_value=(Path("/battery"), 46)),
                   self.assertLogs("frame-hev", level="WARNING")):
-                self.assertEqual(hev.read_battery(), (Path("/battery"), 46))
+                self.assertEqual(hev.read_battery(source="auto"), (Path("/battery"), 46))
 
     def test_bad_probe_output_falls_back(self):
         for output in ("not json", "[]", '{"percent":null}', '{"percent":true}', '{"percent":101}', '{"percent":-1}'):
             with (self.subTest(output=output), mock.patch.object(hev.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=output)),
                   mock.patch.object(hev, "read_sysfs_battery", return_value=(Path("/battery"), 46)),
                   self.assertLogs("frame-hev", level="WARNING")):
-                self.assertEqual(hev.read_battery(), (Path("/battery"), 46))
+                self.assertEqual(hev.read_battery(source="auto"), (Path("/battery"), 46))
+
+    def test_steamvr_source_does_not_fall_back_to_the_kernel(self):
+        with (mock.patch.object(hev.subprocess, "run", side_effect=OSError("missing")),
+              mock.patch.object(hev, "read_sysfs_battery") as kernel):
+            with self.assertRaises(OSError):
+                hev.read_battery(source="steamvr")
+            kernel.assert_not_called()
+
+    def test_read_gauges_reads_each_once(self):
+        with (mock.patch.object(hev.subprocess, "run",
+                                return_value=subprocess.CompletedProcess(
+                                    [], 0, stdout=json.dumps({"percent": 50}))) as probe,
+              mock.patch.object(hev, "read_sysfs_battery",
+                                return_value=(Path("/battery"), 46)) as kernel):
+            self.assertEqual(hev.read_gauges(),
+                             ((Path("/battery"), 46), ("openvr:hmd", 50)))
+            probe.assert_called_once()
+            kernel.assert_called_once()
+
+    def test_choose_battery_uses_already_read_gauges(self):
+        kernel, steamvr = (Path("/battery"), 46), ("openvr:hmd", 50)
+        self.assertEqual(hev.choose_battery(kernel, steamvr, "kernel"), kernel)
+        self.assertEqual(hev.choose_battery(kernel, steamvr, "steamvr"), steamvr)
+        self.assertEqual(hev.choose_battery(kernel, steamvr, "auto"), steamvr)
+        self.assertEqual(hev.choose_battery(kernel, steamvr, "lowest"), kernel)
 
 
 class AudioTests(unittest.TestCase):
@@ -385,7 +455,8 @@ class RuntimeSafetyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             args = SimpleNamespace(button=button, dry_run=True, device=None, device_name=None,
                                    lock_file=Path(temporary)/"runtime.lock", double_tap_ms=350,
-                                   long_hold_ms=1000, debounce_ms=25, resume_guard_ms=1000)
+                                   long_hold_ms=1000, debounce_ms=25, resume_guard_ms=1000,
+                                   thresholds=(), threshold_poll=120)
             with (mock.patch.object(hev.Path, "home", return_value=Path(temporary)),
                   mock.patch.object(hev, "resolve_device", return_value={"path":"fake", "name":"test"}),
                   mock.patch.object(hev, "get_bits", return_value=set()),
@@ -487,6 +558,16 @@ class RuntimeSafetyTests(unittest.TestCase):
             hev.ActionRunner(SimpleNamespace(button="power", dry_run=True),
                              bindings={"single": "bogus"})
 
+    def test_threshold_announcement_bypasses_gesture_bindings(self):
+        args = SimpleNamespace(button="power", dry_run=False)
+        with mock.patch.object(hev.threading, "Thread"):
+            runner = hev.ActionRunner(args, bindings={
+                "single": "sleep", "double": "announce", "long": "none"})
+        with mock.patch.object(hev, "suspend_offset", return_value=13):
+            runner.submit_action("announce")
+        self.assertEqual(runner.audio.get_nowait(), ("threshold", "announce", 13))
+        self.assertTrue(runner.steam.empty())
+
     def test_parser_reads_bindings_from_environment_and_uses_defaults(self):
         with mock.patch.dict(hev.os.environ, {}, clear=True):
             defaults = hev.parser().parse_args(["run"])
@@ -511,7 +592,8 @@ class RuntimeSafetyTests(unittest.TestCase):
         for subscription_fails in (True, False):
             with self.subTest(subscription_fails=subscription_fails), tempfile.TemporaryDirectory() as temporary:
                 args = SimpleNamespace(button="power", dry_run=True, device=None, device_name=None,
-                                       lock_file=Path(temporary)/"runtime.lock")
+                                       lock_file=Path(temporary)/"runtime.lock",
+                                       thresholds=(), threshold_poll=120)
                 monitor = mock.Mock()
                 with (mock.patch.object(hev.Path, "home", return_value=Path(temporary)),
                       mock.patch.object(hev, "resolve_device", return_value={"path":"fake", "name":"test"}),
@@ -591,7 +673,7 @@ class RuntimeSafetyTests(unittest.TestCase):
             args = SimpleNamespace(button="power", dry_run=True, device=None,
                                    device_name=None, lock_file=Path(temp) / "runtime.lock",
                                    double_tap_ms=350, long_hold_ms=1000, debounce_ms=25,
-                                   resume_guard_ms=1000)
+                                   resume_guard_ms=1000, thresholds=(), threshold_poll=120)
             wake_events = b"".join(hev.EVENT.pack(seconds, micros, hev.EV_KEY, hev.KEY_POWER, value)
                                    for seconds, micros, value in [(60, 0, 1), (60, 60000, 0),
                                                                   (60, 200000, 1), (60, 260000, 0)])
@@ -625,6 +707,187 @@ class RuntimeSafetyTests(unittest.TestCase):
                 self.assertEqual(close.call_args_list, [mock.call(99), mock.call(97), mock.call(98)])
                 runner.close.assert_called_once()
                 monitor.close.assert_called_once()
+
+
+class SessionTests(unittest.TestCase):
+    def test_stale_runtime_directory_is_repaired(self):
+        """A menu launch can carry XDG_RUNTIME_DIR with no bus socket."""
+        with tempfile.TemporaryDirectory() as temporary:
+            fallback = Path(temporary) / "runtime"
+            fallback.mkdir()
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                server.bind(str(fallback / "bus"))
+                with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": temporary,
+                                                  "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent"},
+                                     clear=False):
+                    self.assertTrue(hev.session_environment(fallback=fallback))
+                    self.assertEqual(os.environ["XDG_RUNTIME_DIR"], str(fallback))
+                    self.assertEqual(os.environ["DBUS_SESSION_BUS_ADDRESS"],
+                                     f"unix:path={fallback / 'bus'}")
+            finally:
+                server.close()
+
+    def test_missing_bus_is_reported_instead_of_crashing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": temporary}, clear=False):
+                self.assertFalse(hev.session_environment(fallback=Path(temporary) / "absent"))
+
+
+class ThresholdTests(unittest.TestCase):
+    def test_config_parsing_normalises_and_disables(self):
+        self.assertEqual(hev.parse_thresholds("20,10,5"), (20, 10, 5))
+        self.assertEqual(hev.parse_thresholds(" 5, 20  10 "), (20, 10, 5))
+        self.assertEqual(hev.parse_thresholds("20,20"), (20,))
+        self.assertEqual(hev.parse_thresholds("off"), ())
+        self.assertEqual(hev.parse_thresholds(""), ())
+        for bad in ("0", "100", "-5", "twenty", "20,,x"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                hev.parse_thresholds(bad)
+
+    def test_levels_stay_silent_until_crossed_and_fire_once(self):
+        watcher = hev.ThresholdWatcher((20, 10, 5))
+        self.assertIsNone(watcher.update(25))
+        self.assertEqual(watcher.armed, {20, 10, 5})
+        self.assertEqual(watcher.update(20), 20)
+        self.assertIsNone(watcher.update(19))
+        self.assertIsNone(watcher.update(19))
+        self.assertEqual(watcher.update(10), 10)
+        self.assertEqual(watcher.update(5), 5)
+        self.assertIsNone(watcher.update(4))
+        self.assertIsNone(watcher.update(0))
+
+    def test_restart_on_a_low_battery_stays_quiet(self):
+        watcher = hev.ThresholdWatcher((20, 10, 5))
+        self.assertIsNone(watcher.update(8))
+        self.assertEqual(watcher.armed, {5})
+        self.assertEqual(watcher.update(5), 5)
+
+    def test_charging_crossings_are_silent_and_a_recharge_rearms(self):
+        watcher = hev.ThresholdWatcher((20,))
+        self.assertIsNone(watcher.update(25))
+        self.assertIsNone(watcher.update(20, charging=True))
+        self.assertIsNone(watcher.update(21))
+        self.assertIsNone(watcher.update(22))
+        self.assertEqual(watcher.update(20), 20)
+
+    def test_a_level_crossed_while_charging_still_fires_after_unplugging(self):
+        watcher = hev.ThresholdWatcher((20,))
+        watcher.update(25)
+        self.assertIsNone(watcher.update(19, charging=True))
+        self.assertEqual(watcher.armed, {20})
+        self.assertEqual(watcher.update(19), 20)
+
+    def test_one_poll_that_passes_several_levels_announces_the_lowest(self):
+        watcher = hev.ThresholdWatcher((20, 10, 5))
+        watcher.update(25)
+        self.assertEqual(watcher.update(4), 5)
+        self.assertEqual(watcher.armed, set())
+
+    def test_hysteresis_blocks_a_drifting_reading_from_repeating(self):
+        watcher = hev.ThresholdWatcher((20,))
+        watcher.update(21)
+        self.assertEqual(watcher.update(20), 20)
+        self.assertIsNone(watcher.update(21))
+        self.assertIsNone(watcher.update(20))
+
+    def test_a_coarse_poll_still_fires_a_single_crossed_level(self):
+        """At 1% per minute, a 120 s poll can land on 24 after 26; it still fires 25."""
+        watcher = hev.ThresholdWatcher((25,))
+        watcher.update(28)
+        self.assertEqual(watcher.update(24), 25)
+
+    def test_starting_exactly_at_a_level_announces_the_next_drop(self):
+        watcher = hev.ThresholdWatcher((50,))
+        self.assertIsNone(watcher.update(50))
+        self.assertEqual(watcher.update(49), 50)
+
+    def test_starting_below_a_level_stays_quiet_until_charged_above_it(self):
+        watcher = hev.ThresholdWatcher((50,))
+        watcher.update(48)
+        self.assertIsNone(watcher.update(47))
+        watcher.update(52)
+        self.assertEqual(watcher.update(50), 50)
+
+    def test_charging_status_reads_the_same_battery(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "power_supply"
+            battery = root / "max1720x_bat_7-36"
+            battery.mkdir(parents=True)
+            (battery / "type").write_text("Battery\n")
+            (battery / "capacity").write_text("50\n")
+            (battery / "status").write_text("Charging\n")
+            self.assertIs(hev.read_charging(root), True)
+            (battery / "status").write_text("Discharging\n")
+            self.assertIs(hev.read_charging(root), False)
+            (battery / "status").write_text("Unknown\n")
+            self.assertIsNone(hev.read_charging(root))
+            (battery / "status").unlink()
+            self.assertIsNone(hev.read_charging(root))
+        self.assertIsNone(hev.read_charging(Path("/nonexistent/power_supply")))
+
+    def test_settings_validation_matches_what_the_service_accepts(self):
+        good = ("FRAME_HEV_BUTTON=power\nFRAME_HEV_VOLUME=0.65\n"
+                "FRAME_HEV_DOUBLE_TAP_MS=350\nFRAME_HEV_THRESHOLDS=20,10,5\n"
+                "FRAME_HEV_THRESHOLD_POLL=120\n")
+        self.assertIsNone(hev.settings_problem(good))
+        self.assertIsNone(hev.settings_problem("# nothing but a comment\n"))
+        self.assertIsNone(hev.settings_problem("FRAME_HEV_BATTERY_SOURCE=lowest\n"))
+        for bad, expected in (("FRAME_HEV_THRESHOLDS=100\n", "1-99"),
+                              ("FRAME_HEV_VOLUME=1.5\n", "FRAME_HEV_VOLUME"),
+                              ("FRAME_HEV_THRESHOLD_POLL=2\n", "at least 5"),
+                              ("FRAME_HEV_BUTTON=volume\n", "power or aux"),
+                              ("FRAME_HEV_BATTERY_SOURCE=upower\n", "kernel, steamvr, auto, or lowest")):
+            with self.subTest(bad=bad):
+                self.assertIn(expected, hev.settings_problem(bad))
+
+    def test_settings_rendering_preserves_comments_and_other_keys(self):
+        original = ("# keep me\nFRAME_HEV_VOLUME=0.65\nFRAME_HEV_THRESHOLDS=20,10,5\n"
+                    "FRAME_HEV_UPDATE_REPO=someone/else\n")
+        rendered = hev.render_settings(original, {"FRAME_HEV_THRESHOLDS": "25,15",
+                                                  "FRAME_HEV_THRESHOLD_POLL": "300"})
+        self.assertIn("# keep me", rendered)
+        self.assertIn("FRAME_HEV_VOLUME=0.65", rendered)
+        self.assertIn("FRAME_HEV_UPDATE_REPO=someone/else", rendered)
+        self.assertEqual(rendered.count("FRAME_HEV_THRESHOLDS="), 1)
+        self.assertIn("FRAME_HEV_THRESHOLDS=25,15", rendered)
+        self.assertIn("FRAME_HEV_THRESHOLD_POLL=300", rendered)
+        self.assertIsNone(hev.settings_problem(rendered))
+
+    def test_monitor_announces_each_level_once_and_stops(self):
+        readings = [50, 20, 19, 19, 10, 5]
+        submitted = []
+
+        def reader():
+            return "test", readings.pop(0) if readings else 5
+
+        monitor = hev.ThresholdMonitor(hev.ThresholdWatcher((20, 10, 5)), submitted.append, 0.01,
+                                       reader=reader, charging=lambda: False)
+        monitor.start()
+        deadline = time.monotonic() + 5
+        while len(submitted) < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        monitor.close()
+        self.assertEqual(submitted, ["announce", "announce", "announce"])
+        self.assertFalse(monitor.is_alive())
+
+    def test_monitor_survives_a_failed_poll(self):
+        calls = []
+
+        def reader():
+            calls.append(None)
+            if len(calls) == 1:
+                raise RuntimeError("SteamVR unavailable")
+            return "kernel", 50
+
+        monitor = hev.ThresholdMonitor(hev.ThresholdWatcher((20,)), lambda _action: None, 0.01,
+                                       reader=reader, charging=lambda: None)
+        monitor.start()
+        deadline = time.monotonic() + 5
+        while len(calls) < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        monitor.close()
+        self.assertTrue(monitor.watcher.primed)
 
 
 if __name__ == "__main__":

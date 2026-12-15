@@ -6,9 +6,15 @@ in the original Half-Life HEV suit voice.
 - **Single press while awake:** reads the exact battery percentage.
 - **Double press:** puts the Frame to sleep.
 - **Hold:** opens Steam's normal power menu.
+- **Automatic announcements:** speaks 20%, 10%, and 5% as the battery drains.
 
 These are the defaults. You can change which gesture does what during
 installation; see [Choose different power gestures](#choose-different-power-gestures).
+
+> **Fork:** this repository combines customizable power gestures with automatic
+> battery-threshold announcements, a Desktop Mode control panel, and update
+> checks. The FrameDrop button below installs the upstream release; fork builds
+> are published on this repository's releases.
 
 Runs in the background and starts with your Steam session. No root access,
 additional packages, or SteamOS filesystem unlock needed.
@@ -140,15 +146,38 @@ With FrameDrop, install the newer package and launch **Frame HEV** again, then
 choose **Install / Update**. Choose **Uninstall** in that window to remove the
 background service while keeping your settings and audio cache.
 
-To uninstall, connect with `ssh steamos@frame.local` and run:
+In **Desktop Mode** the application menu entry is the quickest way: right-click
+**Frame HEV** and choose **Uninstall Frame HEV…**, or open the panel and press
+**Uninstall…**. The confirmation lists exactly what will be deleted first.
+
+To uninstall from a terminal, connect with `ssh steamos@frame.local` and run:
 
 ```sh
 ~/.local/bin/frame-hev uninstall --purge
 ```
 
-This removes the app, startup service, settings, and cached audio. Omit
-`--purge` to keep your settings and cache. The native power-button handler
-receives presses again when the HEV service stops.
+This removes the app, startup service, menu entry, panel, icons, settings, and
+cached audio. Omit `--purge` to keep your settings and cache. The native
+power-button handler receives presses again when the HEV service stops.
+
+## Application menu
+
+The installer adds **Frame HEV** to the application menu in Desktop Mode:
+
+- **Left-click** opens a small panel with the battery percentage and its source,
+  a running/paused dot for the background service, and a switch that starts or
+  stops that service. **Announce now** speaks the current level, **Settings…**
+  opens real controls instead of a text file, and **Check for updates** follows
+  this project's GitHub releases.
+- **Right-click → Uninstall Frame HEV…** opens a confirmation that lists every
+  path to be removed, then removes the app and its settings.
+- **Settings…** edits the settings as toggles, a volume slider, and a poll
+  interval, then saves and restarts the service. Values that would stop the
+  service from starting are rejected before anything is written.
+
+The menu needs GTK3 Python bindings, which SteamOS provides. If the installer
+cannot find them it prints a notice and skips only the menu; announcements and
+the background service are unaffected.
 
 ## Controls and settings
 
@@ -156,8 +185,10 @@ These commands run **on the Frame**, either in its terminal or over SSH:
 
 ```sh
 ~/.local/bin/frame-hev announce   # Speak the current battery
+~/.local/bin/frame-hev panel      # Open the status panel
 ~/.local/bin/frame-hev status     # Check the service
 ~/.local/bin/frame-hev logs       # Follow logs; Ctrl+C to exit
+~/.local/bin/frame-hev update --check   # Is a newer release available?
 ~/.local/bin/frame-hev stop       # Temporarily restore normal power behavior
 ~/.local/bin/frame-hev start
 ```
@@ -174,6 +205,10 @@ Edit `~/.config/frame-hev/environment`, then run
 | `FRAME_HEV_DOUBLE_ACTION` | `sleep` | Double-press action: `announce`, `sleep`, `power-menu`, or `none` |
 | `FRAME_HEV_LONG_ACTION` | `power-menu` | Hold action: `announce`, `sleep`, `power-menu`, or `none` |
 | `FRAME_HEV_BUTTON` | `power` | Use `aux` for the button above power instead |
+| `FRAME_HEV_THRESHOLDS` | `20,10,5` | Levels announced automatically while discharging, or `off` |
+| `FRAME_HEV_THRESHOLD_POLL` | `120` | Seconds between battery checks for those announcements |
+| `FRAME_HEV_BATTERY_SOURCE` | `kernel` | `kernel` (OS gauge), `steamvr` (Steam's display), `auto`, or `lowest` |
+| `FRAME_HEV_UPDATE_REPO` | `SolacianAllie/Frame-HEV-Power-Level-SFX` | GitHub repository checked for updates |
 
 Aux mode also allows the button's normal action to occur. Power mode is the
 tested default. After waking the Frame, wait one second before using the power
@@ -183,10 +218,61 @@ an action.
 At 0%, the original “Armor compromised” clip plays, because the HEV vocabulary
 does not contain a recorded zero.
 
-Announcements use SteamVR's headset battery percentage to match Steam's
-display. The kernel's raw battery reading can differ by several points. If
-SteamVR cannot provide a valid reading, HEV uses the kernel value and logs that
-fallback; `frame-hev doctor` shows the selected source and the raw reading.
+Announcements follow the **OS battery gauge** by default: the percentage UPower
+and sysfs report, and the level the headset actually shuts down at. SteamVR's
+own HMD percentage runs a few points higher (50 vs 46 observed), which made
+low-battery warnings arrive late. Set `FRAME_HEV_BATTERY_SOURCE=steamvr` to
+follow Steam's display only, `auto` to prefer SteamVR when it is available
+and fall back to the kernel, or `lowest` to read both and follow the lower one
+so a warning can never be late — that mode costs a SteamVR probe per check.
+`frame-hev doctor` shows the selected source and the raw reading.
+
+## Automatic battery announcements
+
+While the Frame is discharging, HEV speaks on its own as the battery passes
+each configured level — 20%, 10%, and 5% by default:
+
+- Each level is announced once per discharge. It re-arms only after the battery
+  climbs two points above it, so a reading that drifts back and forth does not
+  repeat the same level.
+- Nothing is announced while charging. Charging moves the percentage in both
+  directions and would produce announcements that mean nothing. A level crossed
+  while plugged in still announces on the first reading after you unplug.
+- Nothing is announced right after the service starts. The first reading only
+  arms the levels, so restarting on a low battery stays quiet instead of
+  talking over you. Starting exactly on a level arms that level, so the next
+  drop announces it; starting below a level leaves it until the battery
+  charges above it.
+- If a single check passes several levels — after a long sleep, for example —
+  only the lowest crossed level is spoken, because that is the level you are
+  actually at.
+
+Set `FRAME_HEV_THRESHOLDS` to choose the levels (`30,15,5`), or to `off` to
+disable automatic announcements. `FRAME_HEV_THRESHOLD_POLL` sets the number of
+seconds between battery checks. Apply either change with
+`~/.local/bin/frame-hev restart`.
+
+Threshold checks read the same gauge as a double tap: the OS level by default,
+SteamVR's displayed percentage when it is selected.
+
+For a diagnosis, set `FRAME_HEV_DEBUG=1` in the settings and restart. Every
+poll is then logged with its reading, gauge, charging state, and armed levels;
+remove the line when you are done.
+
+## Updates
+
+The panel's **Check for updates** button, or `~/.local/bin/frame-hev update
+--check`, reads `SHA256SUMS` from the project's latest GitHub release — the same
+release assets FrameDrop installs — and compares that version with the installed
+`VERSION`. `~/.local/bin/frame-hev update --apply` downloads the matching source
+archive, verifies it against that checksum, and runs its installer, which
+preserves your settings and audio cache. No API quota is involved.
+
+`FRAME_HEV_UPDATE_REPO` selects the repository. It defaults to this fork,
+`SolacianAllie/Frame-HEV-Power-Level-SFX`; set another `owner/repo` to follow a
+different release stream. Both the archive and the checksum come over the same
+TLS connection, so the checksum catches a truncated or swapped download rather
+than a compromised account.
 
 ## Audio
 
@@ -266,9 +352,11 @@ switches on a virtual button. These checks do not generate physical power events
 The release builder creates the source ZIP, tar.gz, and `dist/SHA256SUMS`, using
 the version in `VERSION`. To also build the FrameDrop ZIP and manifest, pass
 `--framedrop-launcher /path/to/frame-hev-setup`; see
-[FrameDrop release instructions](docs/framedrop.md). The builder uses an
-explicit file list and excludes audio, credentials, local agent settings, and
-Git history.
+[FrameDrop release instructions](docs/framedrop.md). Pass `--release-url` to
+write the manifest for a fork's releases; the default is this repository, and
+`docs/install.html` follows its own GitHub Pages origin, so a fork's page
+installs the fork's build. The builder uses an explicit file list and excludes
+audio, credentials, local agent settings, and Git history.
 
 [Frame development notes](docs/frame-development.md) include remote UI
 inspection, screenshots, and click automation.

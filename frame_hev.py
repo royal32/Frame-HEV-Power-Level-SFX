@@ -33,6 +33,15 @@ ACTIONS = ("announce", "sleep", "power-menu", "none")
 DEFAULT_BINDINGS = {"single": "announce", "double": "sleep", "long": "power-menu"}
 STEAM_ACTIONS = {"sleep": "short", "power-menu": "long"}
 DEFAULT_ASSETS = Path(__file__).resolve().parent / "assets" / "fvox"
+DEFAULT_THRESHOLDS = "20,10,5"
+DEFAULT_THRESHOLD_POLL = 120.0
+# Which gauge every announcement follows. The kernel/UPower percentage is the
+# one the headset shuts down on; SteamVR's runs a few points higher (50 vs 46
+# observed), which made low-battery warnings late.
+DEFAULT_BATTERY_SOURCE = "kernel"
+# A level re-arms this many points above itself, so a reading that drifts up
+# and back down does not announce the same level twice.
+THRESHOLD_HYSTERESIS = 2
 STEAM = Path.home() / ".steam/steam/steamrtarm64/steam"
 OPENVR_LIBRARY = "/opt/steamvr/bin/linuxarm64/libopenvr_api.so"
 WORDS = ("zero one two three four five six seven eight nine ten eleven twelve "
@@ -121,6 +130,82 @@ def phrase(percent):
     return ["power_level_is", *number, "percent"]
 
 
+def parse_thresholds(text):
+    """Turn ``FRAME_HEV_THRESHOLDS`` into descending levels; blank disables."""
+    cleaned = (text or "").strip().lower()
+    if cleaned in ("", "off", "none", "disabled"):
+        return ()
+    levels = []
+    for piece in cleaned.replace(",", " ").split():
+        try:
+            level = int(piece)
+        except ValueError:
+            raise ValueError(f"threshold {piece!r} is not a whole percentage") from None
+        if not 1 <= level <= 99:
+            raise ValueError(f"threshold {level} is outside 1-99")
+        levels.append(level)
+    return tuple(sorted(set(levels), reverse=True))
+
+
+def parse_settings(text):
+    """Read a KEY=value environment file into a dict, ignoring comments."""
+    values = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        name, value = stripped.split("=", 1)
+        values[name.strip()] = value.strip().strip("\"'")
+    return values
+
+
+def render_settings(original, values):
+    """Rewrite the given keys in place, keeping comments and unrelated settings."""
+    lines = []
+    seen = set()
+    for line in original.splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            key = stripped.split("=", 1)[0].strip()
+            if key in values:
+                lines.append(f"{key}={values[key]}")
+                seen.add(key)
+                continue
+        lines.append(line)
+    for key, value in values.items():
+        if key not in seen:
+            lines.append(f"{key}={value}")
+    return "\n".join(lines).rstrip("\n") + "\n"
+
+
+def settings_problem(text):
+    """Return why a settings file would stop the service, or None when it is usable.
+
+    Used by the control panel before it saves, so a typo cannot leave a service
+    that fails every restart.
+    """
+    values = parse_settings(text)
+    try:
+        if "FRAME_HEV_THRESHOLDS" in values:
+            parse_thresholds(values["FRAME_HEV_THRESHOLDS"])
+        if "FRAME_HEV_VOLUME" in values:
+            volume = float(values["FRAME_HEV_VOLUME"])
+            if not 0 <= volume <= 1:
+                return "FRAME_HEV_VOLUME must be between 0.0 and 1.0."
+        if "FRAME_HEV_THRESHOLD_POLL" in values:
+            if float(values["FRAME_HEV_THRESHOLD_POLL"]) < 5:
+                return "FRAME_HEV_THRESHOLD_POLL must be at least 5 seconds."
+        if "FRAME_HEV_BUTTON" in values and values["FRAME_HEV_BUTTON"] not in ("power", "aux"):
+            return "FRAME_HEV_BUTTON must be power or aux."
+        source = values.get("FRAME_HEV_BATTERY_SOURCE")
+        if source is not None and source not in ("kernel", "steamvr", "auto", "lowest"):
+            return "FRAME_HEV_BATTERY_SOURCE must be kernel, steamvr, auto, or lowest."
+    except ValueError as error:
+        message = str(error)
+        return message[:1].upper() + message[1:] + "."
+    return None
+
+
 def openvr_battery_percent():
     """Read SteamVR's HMD battery property in the isolated probe subprocess.
 
@@ -157,22 +242,111 @@ def openvr_battery_percent():
         library.VR_ShutdownInternal()
 
 
-def read_battery(root=None):
-    """Prefer SteamVR's displayed level; an explicit root reads sysfs only."""
-    if root is None:
+def battery_source(source=None):
+    """Return a validated gauge name from an argument or the environment."""
+    chosen = (source or os.environ.get("FRAME_HEV_BATTERY_SOURCE", DEFAULT_BATTERY_SOURCE)).lower()
+    if chosen not in ("kernel", "steamvr", "auto", "lowest"):
+        raise ValueError(f"unknown battery source {chosen!r}")
+    return chosen
+
+
+def read_kernel_battery():
+    return read_sysfs_battery(Path("/sys/class/power_supply"))
+
+
+def read_steamvr_battery():
+    """Read SteamVR's HMD percentage in an isolated, short-lived process.
+
+    Native API failures and hangs stay away from the process holding the
+    power-device grab. No cached percentage or calibration offset.
+    """
+    result = subprocess.run([sys.executable, str(Path(__file__).resolve()), "_openvr-battery"],
+                            capture_output=True, text=True, check=True, timeout=2)
+    report = json.loads(result.stdout)
+    percent = report.get("percent") if isinstance(report, dict) else None
+    if type(percent) is not int or not 0 <= percent <= 100:
+        raise ValueError("invalid OpenVR battery probe result")
+    return "openvr:hmd", percent
+
+
+def choose_battery(kernel, steamvr, source=None):
+    """Pick a reading from already-read gauges, without reading anything."""
+    source = battery_source(source)
+    if source == "kernel":
+        if kernel is None:
+            raise RuntimeError("kernel battery unavailable")
+        return kernel
+    if source == "steamvr":
+        if steamvr is None:
+            raise RuntimeError("SteamVR battery unavailable")
+        return steamvr
+    if source == "auto":
+        chosen = steamvr or kernel
+        if chosen is None:
+            raise RuntimeError("no battery gauge available")
+        return chosen
+    if kernel is None and steamvr is None:
+        raise RuntimeError("no battery gauge available")
+    if kernel is None:
+        return steamvr
+    if steamvr is None:
+        return kernel
+    return steamvr if steamvr[1] < kernel[1] else kernel
+
+
+def read_gauges():
+    """Read both gauges once; either may be None. Returns (kernel, steamvr)."""
+    kernel = steamvr = None
+    errors = []
+    try:
+        kernel = read_kernel_battery()
+    except (OSError, RuntimeError) as error:
+        errors.append(str(error))
+    try:
+        steamvr = read_steamvr_battery()
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        errors.append(str(error))
+    if kernel is None and steamvr is None:
+        raise RuntimeError("; ".join(errors) or "no battery gauge available")
+    return kernel, steamvr
+
+
+def read_battery(root=None, source=None):
+    """Read the chosen battery gauge; an explicit root reads sysfs only.
+
+    ``source`` (or FRAME_HEV_BATTERY_SOURCE) is ``kernel`` to follow the OS
+    gauge that governs shutdown, ``steamvr`` to require SteamVR's displayed
+    level, ``auto`` to prefer SteamVR and fall back to the kernel, or
+    ``lowest`` to read both and take the lower one so warnings are never late.
+    SteamVR reads several points high, so ``kernel`` or ``lowest`` is the
+    honest choice for low-battery warnings.
+    """
+    if root is not None:
+        return read_sysfs_battery(root)
+    source = battery_source(source)
+    if source == "kernel":
+        return read_kernel_battery()
+    if source == "steamvr":
+        return read_steamvr_battery()
+    if source == "auto":
         try:
-            # Keep native API failures and hangs away from the process holding
-            # the power-device grab. No cached percentage or calibration offset.
-            result = subprocess.run([sys.executable, str(Path(__file__).resolve()), "_openvr-battery"],
-                                    capture_output=True, text=True, check=True, timeout=2)
-            report = json.loads(result.stdout)
-            percent = report.get("percent") if isinstance(report, dict) else None
-            if type(percent) is not int or not 0 <= percent <= 100:
-                raise ValueError("invalid OpenVR battery probe result")
-            return "openvr:hmd", percent
+            return read_steamvr_battery()
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             LOG.warning("SteamVR battery unavailable (%s); using raw kernel level", error)
-    return read_sysfs_battery(Path("/sys/class/power_supply") if root is None else root)
+            return read_kernel_battery()
+    kernel = None
+    try:
+        kernel = read_kernel_battery()
+    except (OSError, RuntimeError) as error:
+        LOG.warning("kernel battery unavailable (%s); using SteamVR alone", error)
+    try:
+        steamvr = read_steamvr_battery()
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        LOG.warning("SteamVR battery unavailable (%s); using raw kernel level", error)
+        if kernel is None:
+            raise
+        return kernel
+    return choose_battery(kernel, steamvr, "lowest")
 
 
 def read_sysfs_battery(root):
@@ -195,6 +369,68 @@ def read_sysfs_battery(root):
     if len(preferred or candidates) != 1:
         raise RuntimeError("multiple system batteries found; cannot choose safely")
     return (preferred or candidates)[0]
+
+
+def read_charging(root=None):
+    """True while the battery reports Charging; None when sysfs is unreadable.
+
+    Threshold announcements only make sense on discharge, where the level falls
+    on its own; while plugged in the same number would move both ways.
+    """
+    root = Path("/sys/class/power_supply") if root is None else Path(root)
+    try:
+        path, _ = read_sysfs_battery(root)
+        status = (path / "status").read_text().strip()
+    except (OSError, RuntimeError):
+        return None
+    if status == "Charging":
+        return True
+    if status in ("Discharging", "Not charging", "Full"):
+        return False
+    return None
+
+
+class ThresholdWatcher:
+    """Decide when a battery level deserves an announcement, without repeats.
+
+    The first reading only arms the levels, so restarting the service on a low
+    battery stays quiet; after that a level fires at most once per discharge and
+    re-arms once the battery climbs :data:`THRESHOLD_HYSTERESIS` points above it.
+    Readings taken while charging never announce.
+    """
+
+    def __init__(self, thresholds, hysteresis=THRESHOLD_HYSTERESIS):
+        if hysteresis < 1:
+            raise ValueError("hysteresis must be at least one point")
+        self.thresholds = tuple(thresholds)
+        self.hysteresis = hysteresis
+        self.primed = False
+        self.armed = set()
+
+    def update(self, percent, charging=False):
+        """Return the lowest level just crossed, or None; mutate arming state."""
+        if not 0 <= percent <= 100:
+            raise ValueError("battery percentage must be between 0 and 100")
+        if not self.primed:
+            self.primed = True
+            # Arm levels at or below this reading: a level the battery is
+            # exactly on has not been crossed yet, so a further drop should
+            # announce it. Levels already below the reading stay quiet.
+            self.armed = {level for level in self.thresholds if percent >= level}
+            return None
+        crossed = [level for level in self.thresholds if level in self.armed and percent <= level]
+        if charging:
+            # A level crossed while plugged in is not news, but it must stay
+            # armed so the first reading after unplugging still announces it.
+            crossed = []
+        self.armed.difference_update(crossed)
+        for level in self.thresholds:
+            if percent >= min(100, level + self.hysteresis):
+                self.armed.add(level)
+        if not crossed:
+            return None
+        # A poll can miss several levels at once; the deepest one is the truth.
+        return min(crossed)
 
 
 def read_pcm(path):
@@ -294,6 +530,27 @@ def resolve_device(button, override=None, name=None):
     if button == "power" and device["keys"] != [KEY_POWER]:
         raise RuntimeError(f"{name}: refusing to grab a device with other keys: {device['keys']}")
     return device
+
+
+def session_environment(fallback=None):
+    """Point this process at the signed-in user's session bus when it is missing.
+
+    A menu entry, an SSH login, or a child of a desktop shell can inherit an
+    ``XDG_RUNTIME_DIR`` that has no ``bus`` socket; every ``systemctl --user``
+    call then fails with "failed to connect to user scope". Returns True when a
+    usable bus was found.
+    """
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
+    if not os.environ.get("XDG_RUNTIME_DIR") or not (runtime / "bus").is_socket():
+        runtime = Path(fallback) if fallback else Path(f"/run/user/{os.getuid()}")
+    if not (runtime / "bus").is_socket():
+        return False
+    os.environ["XDG_RUNTIME_DIR"] = str(runtime)
+    address = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+    socket_path = address[len("unix:path="):] if address.startswith("unix:path=") else ""
+    if not socket_path or not Path(socket_path).is_socket():
+        os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={runtime / 'bus'}"
+    return True
 
 
 def preparing_for_sleep():
@@ -424,7 +681,16 @@ class ActionRunner:
             thread.start()
 
     def submit(self, gesture):
-        action = self.bindings.get(gesture, "none")
+        self.submit_action(self.bindings.get(gesture, "none"), gesture)
+
+    def submit_action(self, action, gesture="threshold"):
+        """Dispatch an action directly, bypassing gesture bindings.
+
+        Automatic threshold announcements are not power gestures, so they use
+        this entry point instead of pretending to be a button press.
+        """
+        if action not in ACTIONS:
+            raise ValueError(f"unknown gesture action: {action}")
         if self.args.button == "aux" and action not in ("announce", "none"):
             LOG.info("gesture=%s action=%s skipped: aux is observe-only", gesture, action)
             return
@@ -481,8 +747,9 @@ class ActionRunner:
                     continue
                 if action == "announce":
                     source, percent = read_battery()
+                    label = source if isinstance(source, str) else "kernel"
                     LOG.info("gesture=%s action=announce percent=%s source=%s phrase=%s",
-                             gesture, percent, source, " ".join(phrase(percent)))
+                             gesture, percent, label, " ".join(phrase(percent)))
                     path = compose_wave(self.args.assets, percent)
                     self.execute(["pw-play", f"--volume={self.args.volume}", str(path)], 30, marker)
                 else:
@@ -511,6 +778,51 @@ class ActionRunner:
                 pass  # A busy worker sees stop before waiting again.
         for thread in self.threads:
             thread.join(timeout=2.5)
+
+
+class ThresholdMonitor(threading.Thread):
+    """Poll the battery off the input thread and queue threshold announcements.
+
+    Reading through :func:`read_battery` keeps the spoken level identical to a
+    manual double tap. The OpenVR probe runs in a short-lived child process, so a
+    slow or hung SteamVR can never stall the thread that owns the power button.
+    """
+
+    def __init__(self, watcher, submit, interval, *, reader=read_battery, charging=read_charging):
+        super().__init__(name="frame-hev-thresholds", daemon=True)
+        self.watcher, self.submit, self.interval = watcher, submit, interval
+        self.reader, self.charging = reader, charging
+        self.stop_event = threading.Event()
+
+    def run(self):
+        while not self.stop_event.is_set():
+            try:
+                first = not self.watcher.primed
+                source, percent = self.reader()
+                label = source if isinstance(source, str) else "kernel"
+                charging = bool(self.charging())
+                level = self.watcher.update(percent, charging)
+                if LOG.isEnabledFor(logging.DEBUG):
+                    LOG.debug("threshold poll percent=%s source=%s charging=%s armed=%s",
+                              percent, label, charging,
+                              ",".join(map(str, sorted(self.watcher.armed, reverse=True))) or "none")
+                if first:
+                    LOG.info("thresholds armed at percent=%s levels=%s source=%s", percent,
+                             ",".join(map(str, sorted(self.watcher.armed, reverse=True))) or "none",
+                             label)
+                if level is not None:
+                    LOG.info("threshold=%s percent=%s source=%s action=announce", level, percent, label)
+                    self.submit("announce")
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                LOG.warning("threshold poll failed: %s", error)
+            if self.stop_event.wait(self.interval):
+                return
+
+    def close(self):
+        self.stop_event.set()
+        if self.is_alive():
+            # A poll in flight is a short-lived child process (2 s timeout).
+            self.join(timeout=2.5)
 
 
 def notify_ready():
@@ -547,7 +859,7 @@ def run(args):
             preparing_for_sleep()  # Verify logind before taking ownership of power.
         key = KEY_POWER if args.button == "power" else KEY_AUX
         fd = wake_r = wake_w = None
-        runner = monitor = None
+        runner = monitor = thresholds = None
         quit_event = threading.Event()
         previous_handlers = {}
 
@@ -580,6 +892,10 @@ def run(args):
             controller = GestureController(args.double_tap_ms / 1000, args.long_hold_ms / 1000,
                                            args.debounce_ms / 1000)
             runner = ActionRunner(args, wake, bindings_from_args(args))
+            if args.thresholds:
+                thresholds = ThresholdMonitor(ThresholdWatcher(args.thresholds),
+                                              runner.submit_action, args.threshold_poll)
+                thresholds.start()
             for sig in (signal.SIGINT, signal.SIGTERM):
                 previous_handlers[sig] = signal.signal(sig, request_quit)
             offset = time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
@@ -607,7 +923,8 @@ def run(args):
                 offset = new_offset
                 return now
 
-            LOG.info("Ready device=%s name=%s button=%s", device["path"], device["name"], args.button)
+            LOG.info("Ready device=%s name=%s button=%s thresholds=%s", device["path"], device["name"],
+                     args.button, ",".join(map(str, args.thresholds)) or "off")
             notify_ready()
             while not quit_event.is_set():
                 now = update_resume()
@@ -657,6 +974,8 @@ def run(args):
             # Closing the file descriptor always releases EVIOCGRAB, even on error.
             if fd is not None:
                 os.close(fd)
+            if thresholds:
+                thresholds.close()
             if runner:
                 runner.close()
             if monitor:
@@ -683,7 +1002,7 @@ def doctor(args):
             report["battery"]["kernel"] = {"path": str(raw_path), "percent": raw_percent}
         except (OSError, RuntimeError) as error:
             report["battery"]["kernel"] = {"error": str(error)}
-    except (OSError, RuntimeError) as error:
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         report["battery"] = {"error": str(error)}
     try:
         report["assets"] = {"path": str(args.assets), **validate_assets(args.assets)}
@@ -694,10 +1013,17 @@ def doctor(args):
     except (OSError, RuntimeError) as error:
         report["power_device"] = {"error": str(error)}
     try:
+        report["thresholds"] = {
+            "levels": list(parse_thresholds(os.environ.get("FRAME_HEV_THRESHOLDS", DEFAULT_THRESHOLDS))),
+            "poll_seconds": float(os.environ.get("FRAME_HEV_THRESHOLD_POLL", DEFAULT_THRESHOLD_POLL)),
+        }
+    except ValueError as error:
+        report["thresholds"] = {"error": str(error)}
+    try:
         report["preparing_for_sleep"] = preparing_for_sleep()
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         report["logind"] = {"error": str(error)}
-    report["ok"] = (not any("error" in report[key] for key in ("battery", "assets", "power_device"))
+    report["ok"] = (not any("error" in report[key] for key in ("battery", "assets", "power_device", "thresholds"))
                     and "logind" not in report and bool(report["commands"]["pw-play"])
                     and report["commands"]["steam_exists"])
     print(json.dumps(report, indent=2))
@@ -731,6 +1057,11 @@ def parser():
             child.add_argument("--long-hold-ms", type=float, default=float(os.environ.get("FRAME_HEV_LONG_HOLD_MS", "1000")))
             child.add_argument("--debounce-ms", type=float, default=25)
             child.add_argument("--resume-guard-ms", type=float, default=1000)
+            child.add_argument("--thresholds", default=os.environ.get("FRAME_HEV_THRESHOLDS", DEFAULT_THRESHOLDS),
+                               help="comma-separated percentages to announce automatically; 'off' disables")
+            child.add_argument("--threshold-poll", type=float,
+                               default=float(os.environ.get("FRAME_HEV_THRESHOLD_POLL", DEFAULT_THRESHOLD_POLL)),
+                               help="seconds between battery polls for thresholds")
     return result
 
 
@@ -755,7 +1086,15 @@ def main(argv=None):
             arg_parser.error(f"gesture actions must be one of: {', '.join(ACTIONS)}")
         if not 0 < args.debounce_ms < args.double_tap_ms < args.long_hold_ms or args.resume_guard_ms < 0:
             arg_parser.error("timings require 0 < debounce < double-tap < long-hold and nonnegative resume guard")
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+        try:
+            args.thresholds = parse_thresholds(args.thresholds)
+        except ValueError as error:
+            arg_parser.error(str(error))
+        if args.threshold_poll < 5:
+            arg_parser.error("--threshold-poll must be at least 5 seconds")
+    logging.basicConfig(level=(logging.DEBUG if os.environ.get("FRAME_HEV_DEBUG", "").lower()
+                               in ("1", "true", "yes") else logging.INFO),
+                        format="%(asctime)s %(levelname)s %(message)s")
     try:
         if args.command == "doctor":
             return doctor(args)
