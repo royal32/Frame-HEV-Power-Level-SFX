@@ -1004,10 +1004,11 @@ class ActionRunner:
                     continue
                 source = getattr(self.args, "charge_file",
                                  charge_asset(getattr(self.args, "assets", DEFAULT_ASSETS)))
-                path = compose_charge_sound(
-                    source,
-                    getattr(self.args, "charge_loop_ms", DEFAULT_CHARGE_LOOP_MS),
-                    getattr(self.args, "charge_fade_ms", DEFAULT_CHARGE_FADE_MS))
+                loop_ms = getattr(self.args, "charge_loop_ms", DEFAULT_CHARGE_LOOP_MS)
+                fade_ms = getattr(self.args, "charge_fade_ms", DEFAULT_CHARGE_FADE_MS)
+                path = compose_charge_sound(source, loop_ms, fade_ms)
+                LOG.info("charger: playing %.1f s hum with %.1f s fade",
+                         loop_ms / 1000, min(fade_ms, loop_ms) / 1000)
                 self.execute(["pw-play", f"--volume={getattr(self.args, 'volume', 0.65)}",
                               str(path)], 30, marker)
             except Exception as error:
@@ -1168,7 +1169,13 @@ def run(args):
 
             def check_charge():
                 nonlocal plugged, next_charge_poll
-                plugged = apply_external_power(plugged, read_external_power(), runner.submit_charge)
+                current = read_external_power()
+                previous = plugged
+                if LOG.isEnabledFor(logging.DEBUG):
+                    LOG.debug("charger poll external_power=%s previous=%s", current, previous)
+                plugged = apply_external_power(previous, current, runner.submit_charge)
+                if plugged is not None and plugged != previous:
+                    LOG.info("charger: external power %s", "connected" if plugged else "disconnected")
                 next_charge_poll = time.monotonic() + CHARGE_POLL_SECONDS
 
             def update_resume():
