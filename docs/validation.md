@@ -375,8 +375,12 @@ Validated on the Deck and Frame on December 15, 2026.
   unplug from a primed idle stream completed in 0.624 s (the 0.598 s cue plus
   about 26 ms), and an unplug one second into a hum completed in 0.786 s (the
   cue plus about 0.19 s), with no playback warnings. A rapid unplug/replug
-  logged the off cue followed by a fresh plug session. The audible headset
-  check of this build is pending.
+  logged the off cue followed by a fresh plug session. The user confirmed the
+  hand-off through the headset: unplugging during and after the hum now feels
+  immediate, and the boosted cue is clearly audible. Physical runs at 05:43:02
+  and 05:43:07 logged `external power disconnected` followed by `playing
+  unplug sound`; replugs at 05:43:04 and 05:43:10 started fresh plug sessions.
+  No playback warnings were logged.
 - Plug detection reads line-power `online`, not battery `status=Charging`, so
   a charger connected at 100% still triggers. UPower
   `PropertiesChanged` wakes the input loop; a five-second sysfs check is the

@@ -786,6 +786,7 @@ class ChargerTests(unittest.TestCase):
         command = playback.call_args.args[0]
         self.assertEqual(command[:2], ["pw-play", "--raw"])
         self.assertIn("--format=u8", command)
+        self.assertEqual(playback.call_args.kwargs["start_delay"], hev.CHARGE_START_DELAY)
 
     def test_prime_session_stays_idle_until_the_off_cue(self):
         args = SimpleNamespace(button="power", dry_run=False, charge_sound=True,
@@ -813,9 +814,10 @@ class ChargerTests(unittest.TestCase):
                                 return_value=((1, 1, 8000), iter([]))),
               mock.patch.object(hev, "read_pcm",
                                 return_value=((1, 1, 8000), b"\x40\x50")),
-              mock.patch.object(runner, "play_stream", side_effect=play)):
+              mock.patch.object(runner, "play_stream", side_effect=play) as playback):
             runner.play_charge_session("prime", 7)
         self.assertFalse(runner.charge_active)
+        self.assertEqual(playback.call_args.kwargs["start_delay"], 0.0)
 
     def test_scale_pcm_clamps_instead_of_wrapping(self):
         self.assertEqual(hev.scale_pcm(b"\x00\x80\xff", 1, 2.0),
