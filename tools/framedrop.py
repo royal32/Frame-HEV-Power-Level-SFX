@@ -58,7 +58,8 @@ def run_action(action, *, source=ROOT, home=None, show_ui=True):
         command = [sys.executable, str(source / "tools/install.py")]
         progress_text = "Setting up HEV announcements.\nDownloading and checking audio may take a minute."
         success_text = ("HEV battery announcements are ready.\n\n"
-                        "Double-tap power while awake to hear your battery level.\n"
+                        "Your saved power gestures are active.\n"
+                        "The default is double-tap to hear your battery level.\n"
                         "Setup is complete; you can close this app.\n\n"
                         "Open Frame HEV again to update or uninstall.")
     elif action == "uninstall":

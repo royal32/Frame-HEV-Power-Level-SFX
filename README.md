@@ -7,6 +7,9 @@ in the original Half-Life HEV suit voice.
 - **Single press:** puts the Frame to sleep, with a short 350 ms delay.
 - **Hold:** opens Steam's normal power menu.
 
+These are the defaults. You can change which gesture does what during
+installation; see [Choose different power gestures](#choose-different-power-gestures).
+
 Runs in the background and starts with your Steam session. No root access,
 additional packages, or SteamOS filesystem unlock needed.
 
@@ -82,8 +85,9 @@ audio, and enables the background service. Your computer needs SSH and tar;
 Windows also needs scp (part of OpenSSH Client). Python is only required on the
 Frame, where SteamOS already provides it.
 
-When it says **installed**, double-tap power on the awake headset. Installation
-does not automatically play a sound.
+When it says **installed**, use your configured double-press gesture
+(double-tap by default) on the awake headset. Installation does not automatically
+play a sound.
 
 If `frame.local` cannot be found, try `frame` or the Frame's IP address:
 
@@ -99,11 +103,38 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -HostName stea
 `bash install.sh --local`. All installer commands run as the normal Steam user,
 without `sudo`.
 
+### Choose different power gestures
+
+The defaults are **single press sleeps**, **double press announces**, and
+**hold opens the power menu**. You can bind each gesture to `announce`, `sleep`,
+`power-menu`, or `none` during installation. For example, this makes one press
+read the battery and a quick double press sleep:
+
+```sh
+bash install.sh --single-action announce --double-action sleep
+```
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 `
+  -SingleAction announce -DoubleAction sleep
+```
+
+The same flags work on later updates. Only the actions you pass are changed;
+omitted actions and all other settings are preserved. The installer also writes
+the bindings to `~/.config/frame-hev/environment`, so they survive updates.
+
+A single press waits for the double-tap window (350 ms by default) before it
+acts, because the service must first rule out a double press. Set an action to
+`none` to disable that gesture. In aux mode the button is observe-only, so only
+`announce` and `none` bindings run; the button's native action still fires.
+
 ## Update or uninstall
 
 To update, download a newer release and run the same installer again. It reuses
-verified audio and preserves your settings. It prepares and checks the update
-before replacing the running installation, and rolls back if startup fails.
+verified audio and preserves your settings, including gesture bindings. It
+prepares and checks the update before replacing the running installation, and
+rolls back if startup fails. Pass the action flags again only when you want to
+change a binding.
 
 With FrameDrop, install the newer package and launch **Frame HEV** again, then
 choose **Install / Update**. Choose **Uninstall** in that window to remove the
@@ -138,6 +169,10 @@ Edit `~/.config/frame-hev/environment`, then run
 | --- | --- | --- |
 | `FRAME_HEV_VOLUME` | `0.65` | Announcement volume from `0.0` to `1.0`, relative to headset volume |
 | `FRAME_HEV_DOUBLE_TAP_MS` | `350` | Maximum gap between the first release and second press |
+| `FRAME_HEV_LONG_HOLD_MS` | `1000` | Hold duration before the long-press gesture fires |
+| `FRAME_HEV_SINGLE_ACTION` | `sleep` | One-press action: `announce`, `sleep`, `power-menu`, or `none` |
+| `FRAME_HEV_DOUBLE_ACTION` | `announce` | Double-press action: `announce`, `sleep`, `power-menu`, or `none` |
+| `FRAME_HEV_LONG_ACTION` | `power-menu` | Hold action: `announce`, `sleep`, `power-menu`, or `none` |
 | `FRAME_HEV_BUTTON` | `power` | Use `aux` for the button above power instead |
 
 Aux mode also allows the button's normal action to occur. Power mode is the

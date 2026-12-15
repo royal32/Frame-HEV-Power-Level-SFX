@@ -169,7 +169,7 @@ def main() -> None:
                 lines.extend(tail.splitlines())
                 assert child.returncode == 0, lines
                 assert sum("action=announce" in line for line in lines) == 1, lines
-                assert not any("action=short" in line or "action=long" in line for line in lines), lines
+                assert not any("action=sleep" in line or "action=power-menu" in line for line in lines), lines
                 print("PASS: private-bus aux resume, wake guard, fresh gesture, and idle shutdown")
                 return
             # A quick double tap must announce once and suppress native sleep.
@@ -179,13 +179,13 @@ def main() -> None:
             read_until("action=announce")
             time.sleep(0.65)
             assert not select.select([observer], [], [], 0)[0], "Grab leaked button events"
-            assert not any("action=short" in line for line in lines), lines
-            # A normal single tap still reaches the native short-press action.
+            assert not any("action=sleep" in line for line in lines), lines
+            # A normal single tap still reaches the native sleep action.
             tap()
-            read_until("action=short")
-            # Holding power produces one long action; release must not sleep.
+            read_until("action=sleep")
+            # Holding power produces one power-menu action; release must not sleep.
             emit(1)
-            read_until("action=long")
+            read_until("action=power-menu")
             emit(0)
             time.sleep(0.5)
             child.terminate()
@@ -193,8 +193,8 @@ def main() -> None:
             print(tail, end="")
             lines.extend(tail.splitlines())
             assert sum("action=announce" in x for x in lines) == 1, lines
-            assert sum("action=short" in x for x in lines) == 1, lines
-            assert sum("action=long" in x for x in lines) == 1, lines
+            assert sum("action=sleep" in x for x in lines) == 1, lines
+            assert sum("action=power-menu" in x for x in lines) == 1, lines
             # Closing the daemon's fd restores events to an existing observer.
             tap()
             assert select.select([observer], [], [], 1)[0], "Grab was not released on stop"

@@ -4,3 +4,9 @@ FRAME_HEV_BUTTON=power
 FRAME_HEV_VOLUME=0.65
 # Maximum gap between the first release and the second press.
 FRAME_HEV_DOUBLE_TAP_MS=350
+# Hold this long for the long-press gesture.
+FRAME_HEV_LONG_HOLD_MS=1000
+# Bind each gesture to announce, sleep, power-menu, or none.
+FRAME_HEV_SINGLE_ACTION=sleep
+FRAME_HEV_DOUBLE_ACTION=announce
+FRAME_HEV_LONG_ACTION=power-menu

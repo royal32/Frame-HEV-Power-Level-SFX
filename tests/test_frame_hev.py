@@ -1,5 +1,6 @@
 import importlib.util
 import ctypes
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -24,30 +25,30 @@ class GestureTests(unittest.TestCase):
     def test_single_delayed_until_window_expires(self):
         self.assertEqual(self.tap(1), [])
         self.assertEqual(self.g.tick(1.4), [])
-        self.assertEqual(self.g.tick(1.411), ["short"])
+        self.assertEqual(self.g.tick(1.411), ["single"])
         self.assertEqual(self.g.tick(2), [])
 
-    def test_double_tap_announces_once(self):
+    def test_double_tap_emits_once(self):
         self.assertEqual(self.tap(1), [])
-        self.assertEqual(self.tap(1.3), ["announce"])
+        self.assertEqual(self.tap(1.3), ["double"])
         self.assertEqual(self.g.tick(3), [])
 
     def test_second_press_can_finish_after_window(self):
         self.tap(1)
         self.g.event(1, 1.4)
         self.assertEqual(self.g.tick(1.5), [])
-        self.assertEqual(self.g.event(0, 1.6), ["announce"])
+        self.assertEqual(self.g.event(0, 1.6), ["double"])
 
     def test_late_second_is_two_singles(self):
         self.tap(1)
-        self.assertEqual(self.tap(1.5), ["short"])
-        self.assertEqual(self.g.tick(2), ["short"])
+        self.assertEqual(self.tap(1.5), ["single"])
+        self.assertEqual(self.g.tick(2), ["single"])
 
     def test_triple_is_double_then_single(self):
         self.tap(1)
-        self.assertEqual(self.tap(1.2), ["announce"])
+        self.assertEqual(self.tap(1.2), ["double"])
         self.assertEqual(self.tap(1.4), [])
-        self.assertEqual(self.g.tick(2), ["short"])
+        self.assertEqual(self.g.tick(2), ["single"])
 
     def test_long_hold_and_repeats(self):
         self.g.event(1, 1)
@@ -71,7 +72,7 @@ class GestureTests(unittest.TestCase):
         self.tap(3)
         self.g.event(1, 3.065)
         self.g.event(0, 3.07)
-        self.assertEqual(self.g.tick(4), ["short"])
+        self.assertEqual(self.g.tick(4), ["single"])
 
     def test_resume_or_dropped_event_reset_does_not_synthesize(self):
         self.tap(1)
@@ -80,7 +81,7 @@ class GestureTests(unittest.TestCase):
         self.assertEqual(self.g.event(0, 3), [])
         self.assertEqual(self.g.tick(4), [])
         self.assertEqual(self.tap(5), [])
-        self.assertEqual(self.g.tick(6), ["short"])
+        self.assertEqual(self.g.tick(6), ["single"])
 
 
     def test_deadline_tracks_second_hold_and_returns_to_idle(self):
@@ -98,10 +99,10 @@ class GestureTests(unittest.TestCase):
 
     def test_single_deadline_fires_once_and_double_tap_cancels_it(self):
         self.tap(1)
-        self.assertEqual(self.g.tick(self.g.deadline()), ["short"])
+        self.assertEqual(self.g.tick(self.g.deadline()), ["single"])
         self.assertIsNone(self.g.deadline())
         self.tap(3)
-        self.assertEqual(self.tap(3.2), ["announce"])
+        self.assertEqual(self.tap(3.2), ["double"])
         self.assertIsNone(self.g.deadline())
 
 
@@ -425,7 +426,7 @@ class RuntimeSafetyTests(unittest.TestCase):
                  (30.3,30,[99],fresh,[],None)]
         with self.assertLogs("frame-hev", level="INFO"):
             runner, waits, _ = self.exercise_runtime(steps, button="aux")
-        runner.submit.assert_called_once_with("announce")
+        runner.submit.assert_called_once_with("double")
         self.assertTrue(all(timeout is None for _, _, timeout in waits))
 
     def test_gesture_deadlines_wake_without_input(self):
@@ -436,7 +437,7 @@ class RuntimeSafetyTests(unittest.TestCase):
                  (3,0,[99],hold,[],None),(4,0,[],b"",[],None),
                  (4.1,0,[99],release,[],None)]
         runner, waits, _ = self.exercise_runtime(steps)
-        self.assertEqual(runner.submit.call_args_list, [mock.call("short"),mock.call("long")])
+        self.assertEqual(runner.submit.call_args_list, [mock.call("single"), mock.call("long")])
         self.assertAlmostEqual(waits[1][2], 0.31)
         self.assertEqual(waits[3][2], 1)
         self.assertIsNone(waits[4][2])
@@ -456,16 +457,55 @@ class RuntimeSafetyTests(unittest.TestCase):
         args = SimpleNamespace(button="aux", dry_run=False)
         with mock.patch.object(hev.threading, "Thread"):
             runner = hev.ActionRunner(args)
-        runner.submit("short")
+        runner.submit("single")
         runner.submit("long")
         self.assertTrue(runner.steam.empty())
         self.assertTrue(runner.audio.empty())
         with mock.patch.object(hev, "suspend_offset", return_value=0):
-            runner.submit("announce")
+            runner.submit("double")
             with self.assertLogs("frame-hev", level="WARNING"):
-                runner.submit("announce")
+                runner.submit("double")
         self.assertEqual(runner.audio.qsize(), 1)
-        self.assertEqual(runner.audio.get_nowait(), ("announce", 0))
+        self.assertEqual(runner.audio.get_nowait(), ("double", "announce", 0))
+
+    def test_custom_bindings_map_single_announce_and_double_sleep(self):
+        args = SimpleNamespace(button="power", dry_run=False)
+        with mock.patch.object(hev.threading, "Thread"):
+            runner = hev.ActionRunner(args, bindings={
+                "single": "announce", "double": "sleep", "long": "none"})
+        with mock.patch.object(hev, "suspend_offset", return_value=7):
+            runner.submit("single")
+            runner.submit("double")
+            runner.submit("long")
+        self.assertEqual(runner.audio.get_nowait(), ("single", "announce", 7))
+        self.assertEqual(runner.steam.get_nowait(), ("double", "sleep", 7))
+        self.assertTrue(runner.audio.empty())
+        self.assertTrue(runner.steam.empty())
+
+    def test_invalid_binding_action_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "unknown gesture action: bogus"):
+            hev.ActionRunner(SimpleNamespace(button="power", dry_run=True),
+                             bindings={"single": "bogus"})
+
+    def test_parser_reads_bindings_from_environment_and_uses_defaults(self):
+        with mock.patch.dict(hev.os.environ, {}, clear=True):
+            defaults = hev.parser().parse_args(["run"])
+        self.assertEqual(hev.bindings_from_args(defaults), hev.DEFAULT_BINDINGS)
+        with mock.patch.dict(hev.os.environ, {
+                "FRAME_HEV_SINGLE_ACTION": "announce",
+                "FRAME_HEV_DOUBLE_ACTION": "sleep",
+                "FRAME_HEV_LONG_ACTION": "none"}):
+            configured = hev.parser().parse_args(["run"])
+        self.assertEqual(hev.bindings_from_args(configured), {
+            "single": "announce", "double": "sleep", "long": "none"})
+
+    def test_invalid_environment_action_exits_before_starting_runtime(self):
+        with (mock.patch.dict(hev.os.environ, {"FRAME_HEV_SINGLE_ACTION": "bogus"}),
+              mock.patch.object(hev, "run") as run,
+              mock.patch("sys.stderr", new_callable=io.StringIO)):
+            with self.assertRaises(SystemExit):
+                hev.main(["run"])
+        run.assert_not_called()
 
     def test_startup_failure_closes_pipe_and_subscription_before_grab(self):
         for subscription_fails in (True, False):
@@ -501,7 +541,7 @@ class RuntimeSafetyTests(unittest.TestCase):
     def test_steam_failure_wakes_input_loop(self):
         runner = self.runner()
         runner.wake = mock.Mock()
-        runner.steam.put(("short", 0))
+        runner.steam.put(("single", "sleep", 0))
         with (mock.patch.object(runner.stop, "is_set", side_effect=[False, True]),
               mock.patch.object(hev, "stale_action", return_value=False),
               mock.patch.object(hev, "preparing_for_sleep", return_value=False),
@@ -514,7 +554,7 @@ class RuntimeSafetyTests(unittest.TestCase):
     def test_queued_power_before_suspend_is_ignored_and_fresh_power_dispatches(self):
         runner = self.runner()
         with mock.patch.object(hev, "suspend_offset", side_effect=[0, 10]):
-            runner.submit("short")
+            runner.submit("single")
             runner.submit("long")
         # The worker drains two actions after a ten-second suspend.
         with (mock.patch.object(runner.stop, "is_set", side_effect=[False, False, True]),
@@ -528,7 +568,7 @@ class RuntimeSafetyTests(unittest.TestCase):
 
     def test_suspend_during_sleep_query_discards_power_action(self):
         runner = self.runner()
-        runner.steam.put(("short", 0))
+        runner.steam.put(("single", "sleep", 0))
         with (mock.patch.object(runner.stop, "is_set", side_effect=[False, True]),
               mock.patch.object(hev, "suspend_offset", side_effect=[0, 10]),
               mock.patch.object(hev, "preparing_for_sleep", return_value=False),

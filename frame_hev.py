@@ -28,6 +28,10 @@ LOG = logging.getLogger("frame-hev")
 EV_SYN, EV_KEY, SYN_REPORT, SYN_DROPPED = 0, 1, 0, 3
 KEY_POWER, KEY_AUX = 116, 353
 EVENT = struct.Struct("llHHi")
+GESTURES = ("single", "double", "long")
+ACTIONS = ("announce", "sleep", "power-menu", "none")
+DEFAULT_BINDINGS = {"single": "sleep", "double": "announce", "long": "power-menu"}
+STEAM_ACTIONS = {"sleep": "short", "power-menu": "long"}
 DEFAULT_ASSETS = Path(__file__).resolve().parent / "assets" / "fvox"
 STEAM = Path.home() / ".steam/steam/steamrtarm64/steam"
 OPENVR_LIBRARY = "/opt/steamvr/bin/linuxarm64/libopenvr_api.so"
@@ -38,7 +42,7 @@ TENS = {20: "twenty", 30: "thirty", 40: "fourty", 50: "fifty", 60: "sixty",
 
 
 class GestureController:
-    """Two completed taps announce; single and held presses retain Steam actions.
+    """Resolve single, double, and long gestures without losing the first tap.
 
     The intertap window begins on release. Repeats and very short bounce pulses
     are ignored. A second press reserves the first until its outcome is known.
@@ -58,14 +62,14 @@ class GestureController:
         actions = []
         if self.down is not None and not self.held_action and now >= self.down + self.long_hold:
             # A held second press takes precedence: dispatching the reserved
-            # short first could suspend Steam before its long-press menu opens.
+            # single first could suspend Steam before its long-press menu opens.
             self.pending = None
             self.second = False
             self.held_action = True
             actions.append("long")
         if self.down is None and self.pending is not None and now >= self.pending + self.double_tap:
             self.pending = None
-            actions.append("short")
+            actions.append("single")
         return actions
 
     def event(self, value, now):
@@ -87,7 +91,7 @@ class GestureController:
             elif duration >= self.debounce:
                 if self.second:
                     self.pending = None
-                    actions.append("announce")
+                    actions.append("double")
                 else:
                     self.pending = now
             self.second = False
@@ -399,9 +403,15 @@ class SleepMonitor:
 
 class ActionRunner:
     """Bounded queues keep input processing independent of subprocesses."""
-    def __init__(self, args, wake=None):
+    def __init__(self, args, wake=None, bindings=None):
         self.args = args
         self.wake = wake
+        self.bindings = dict(DEFAULT_BINDINGS)
+        if bindings is not None:
+            unknown = set(bindings.values()) - set(ACTIONS)
+            if unknown:
+                raise ValueError(f"unknown gesture action: {', '.join(sorted(unknown))}")
+            self.bindings.update(bindings)
         self.audio = queue.Queue(maxsize=1)
         self.steam = queue.Queue(maxsize=8)
         self.errors = queue.Queue()
@@ -413,15 +423,17 @@ class ActionRunner:
         for thread in self.threads:
             thread.start()
 
-    def submit(self, action):
-        if self.args.button == "aux" and action != "announce":
+    def submit(self, gesture):
+        action = self.bindings.get(gesture, "none")
+        if self.args.button == "aux" and action not in ("announce", "none"):
+            LOG.info("gesture=%s action=%s skipped: aux is observe-only", gesture, action)
             return
-        LOG.info("action=%s", action)
-        if self.args.dry_run:
+        LOG.info("gesture=%s action=%s", gesture, action)
+        if action == "none" or self.args.dry_run:
             return
         target = self.audio if action == "announce" else self.steam
         try:
-            target.put_nowait((action, suspend_offset()))
+            target.put_nowait((gesture, action, suspend_offset()))
         except queue.Full:
             if action == "announce":
                 LOG.warning("audio queue full; announcement skipped")
@@ -454,28 +466,31 @@ class ActionRunner:
             if item is None:
                 tasks.task_done()
                 return
-            action, marker = item
+            gesture, action, marker = item
             try:
                 if stale_action(marker):
-                    LOG.info("action=%s skipped: queued before resume", action)
+                    LOG.info("gesture=%s action=%s skipped: queued before resume", gesture, action)
                     continue
                 sleeping = preparing_for_sleep()
                 # The bus query can block across a suspend/resume cycle.
                 if stale_action(marker):
-                    LOG.info("action=%s skipped: resumed during sleep query", action)
+                    LOG.info("gesture=%s action=%s skipped: resumed during sleep query", gesture, action)
                     continue
                 if sleeping:
-                    LOG.info("action=%s skipped: preparing for sleep", action)
+                    LOG.info("gesture=%s action=%s skipped: preparing for sleep", gesture, action)
                     continue
                 if action == "announce":
                     source, percent = read_battery()
-                    LOG.info("action=announce percent=%s source=%s phrase=%s", percent, source, " ".join(phrase(percent)))
+                    LOG.info("gesture=%s action=announce percent=%s source=%s phrase=%s",
+                             gesture, percent, source, " ".join(phrase(percent)))
                     path = compose_wave(self.args.assets, percent)
                     self.execute(["pw-play", f"--volume={self.args.volume}", str(path)], 30, marker)
                 else:
-                    self.execute([str(self.args.steam), "-ifrunning", f"steam://{action}powerpress"], 5, marker)
+                    steam_action = STEAM_ACTIONS[action]
+                    self.execute([str(self.args.steam), "-ifrunning",
+                                  f"steam://{steam_action}powerpress"], 5, marker)
             except Exception as error:
-                LOG.error("action=%s failed: %s", action, error)
+                LOG.error("gesture=%s action=%s failed: %s", gesture, action, error)
                 if action != "announce":
                     self.errors.put(error)
                     if self.wake:
@@ -506,6 +521,11 @@ def notify_ready():
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
             sock.connect(address)
             sock.sendall(b"READY=1")
+
+
+def bindings_from_args(args):
+    return {gesture: getattr(args, f"{gesture}_action", DEFAULT_BINDINGS[gesture])
+            for gesture in GESTURES}
 
 
 def run(args):
@@ -559,7 +579,7 @@ def run(args):
                 LOG.warning("aux is observe-only; its native action also fires")
             controller = GestureController(args.double_tap_ms / 1000, args.long_hold_ms / 1000,
                                            args.debounce_ms / 1000)
-            runner = ActionRunner(args, wake)
+            runner = ActionRunner(args, wake, bindings_from_args(args))
             for sig in (signal.SIGINT, signal.SIGTERM):
                 previous_handlers[sig] = signal.signal(sig, request_quit)
             offset = time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
@@ -698,6 +718,12 @@ def parser():
             child.add_argument("--percent", type=int)
         if command == "run":
             child.add_argument("--button", choices=("power", "aux"), default=os.environ.get("FRAME_HEV_BUTTON", "power"))
+            child.add_argument("--single-action", choices=ACTIONS,
+                               default=os.environ.get("FRAME_HEV_SINGLE_ACTION", DEFAULT_BINDINGS["single"]))
+            child.add_argument("--double-action", choices=ACTIONS,
+                               default=os.environ.get("FRAME_HEV_DOUBLE_ACTION", DEFAULT_BINDINGS["double"]))
+            child.add_argument("--long-action", choices=ACTIONS,
+                               default=os.environ.get("FRAME_HEV_LONG_ACTION", DEFAULT_BINDINGS["long"]))
             child.add_argument("--device", type=Path)
             child.add_argument("--device-name")
             child.add_argument("--lock-file", type=Path, help="override singleton lock (for isolated input tests)")
@@ -724,6 +750,9 @@ def main(argv=None):
     if args.command == "run":
         if args.button not in ("power", "aux"):
             arg_parser.error("FRAME_HEV_BUTTON must be power or aux")
+        unknown = set(bindings_from_args(args).values()) - set(ACTIONS)
+        if unknown:
+            arg_parser.error(f"gesture actions must be one of: {', '.join(ACTIONS)}")
         if not 0 < args.debounce_ms < args.double_tap_ms < args.long_hold_ms or args.resume_guard_ms < 0:
             arg_parser.error("timings require 0 < debounce < double-tap < long-hold and nonnegative resume guard")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,13 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 UNIT = "frame-hev.service"
 NATIVE_UNIT = "steamos-powerbuttond.service"
+BINDING_KEYS = {
+    "single": "FRAME_HEV_SINGLE_ACTION",
+    "double": "FRAME_HEV_DOUBLE_ACTION",
+    "long": "FRAME_HEV_LONG_ACTION",
+}
+ACTIONS = ("announce", "sleep", "power-menu", "none")
+DEFAULT_BINDINGS = {"single": "sleep", "double": "announce", "long": "power-menu"}
 
 
 def command(args, *, check=True, capture=False):
@@ -93,8 +101,57 @@ def restore(path, previous):
         atomic_write(path, *previous)
 
 
-def install(source=ROOT, home=None, *, offline=False, source_dir=None):
+def update_environment(data, actions):
+    """Merge gesture bindings into an environment file without losing comments."""
+    text = data.decode("utf-8")
+    lines = text.splitlines(keepends=True)
+    for gesture, env_key in BINDING_KEYS.items():
+        if gesture not in actions:
+            continue
+        replacement = f"{env_key}={actions[gesture]}"
+        pattern = re.compile(rf"^\s*{re.escape(env_key)}\s*=")
+        found = False
+        updated = []
+        for line in lines:
+            if pattern.match(line):
+                ending = "\r\n" if line.endswith("\r\n") else "\n"
+                updated.append(replacement + ending)
+                found = True
+            else:
+                updated.append(line)
+        if not found:
+            if updated and not updated[-1].endswith(("\n", "\r")):
+                updated[-1] += "\n"
+            updated.append(replacement + "\n")
+        lines = updated
+    return "".join(lines).encode("utf-8")
+
+
+def read_bindings(path):
+    """Return effective bindings, defaulting settings missing from older installs."""
+    bindings = dict(DEFAULT_BINDINGS)
+    if path.exists():
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            return bindings
+        for line in lines:
+            if not line.strip() or line.lstrip().startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            for gesture, env_key in BINDING_KEYS.items():
+                if key.strip() == env_key:
+                    bindings[gesture] = value.strip().strip("'\"")
+    return bindings
+
+
+def install(source=ROOT, home=None, *, offline=False, source_dir=None, actions=None):
     """Stage and validate before touching a running installation; roll back failures."""
+    actions = {} if actions is None else dict(actions)
+    unknown = set(actions) - set(BINDING_KEYS)
+    unknown.update(set(actions.values()) - set(ACTIONS))
+    if unknown:
+        raise ValueError(f"unknown gesture action: {', '.join(sorted(unknown))}")
     home = Path.home() if home is None else Path(home)
     source = Path(source)
     preflight()
@@ -112,6 +169,7 @@ def install(source=ROOT, home=None, *, offline=False, source_dir=None):
     if app.is_symlink():
         raise RuntimeError(f"Refusing to replace a symlink: {app}")
     old_unit, old_launcher = snapshot(unit), snapshot(launcher)
+    old_settings = snapshot(settings) if actions and settings.exists() else None
     old_active = systemctl("is-active", "--quiet", UNIT, check=False).returncode == 0
     old_enabled = systemctl("is-enabled", "--quiet", UNIT, check=False).returncode == 0
     app.parent.mkdir(parents=True, exist_ok=True)
@@ -119,7 +177,7 @@ def install(source=ROOT, home=None, *, offline=False, source_dir=None):
     staged = work / "application"
     backup = work / "previous"
     preserve_work = False
-    moved_new = made_settings = False
+    moved_new = made_settings = settings_modified = False
     try:
         staged.mkdir()
         for relative in ("frame_hev.py", "VERSION", "LICENSE", "README.md",
@@ -150,8 +208,15 @@ def install(source=ROOT, home=None, *, offline=False, source_dir=None):
             atomic_write(unit, (source / "systemd/frame-hev.service").read_bytes(), 0o644)
             atomic_write(launcher, (source / "tools/control.sh").read_bytes(), 0o755)
             if not settings.exists():
-                atomic_write(settings, (source / "config/environment").read_bytes(), 0o600)
+                data = (source / "config/environment").read_bytes()
+                if actions:
+                    data = update_environment(data, actions)
+                atomic_write(settings, data, 0o600)
                 made_settings = True
+            elif actions:
+                data = update_environment(settings.read_bytes(), actions)
+                atomic_write(settings, data, old_settings[1])
+                settings_modified = True
             systemctl("daemon-reload")
             systemctl("reset-failed", UNIT, check=False)
             systemctl("enable", "--now", UNIT)
@@ -168,6 +233,8 @@ def install(source=ROOT, home=None, *, offline=False, source_dir=None):
                 restore(launcher, old_launcher)
                 if made_settings:
                     settings.unlink(missing_ok=True)
+                elif settings_modified:
+                    restore(settings, old_settings)
                 systemctl("daemon-reload")
                 systemctl("enable" if old_enabled else "disable", UNIT, check=old_enabled)
                 if old_active:
@@ -180,9 +247,9 @@ def install(source=ROOT, home=None, *, offline=False, source_dir=None):
         if not preserve_work:
             shutil.rmtree(work)
     version = (app / "VERSION").read_text().strip()
+    bindings = read_bindings(settings)
     print(f"\nFrame HEV {version} is installed and enabled at startup.")
-    print("Double-tap power while awake to hear the battery level.")
-    print("Single press still sleeps; hold still opens the power menu.")
+    print("Power gestures: single={single}, double={double}, hold={long}.".format(**bindings))
     print("Try now:   ~/.local/bin/frame-hev announce")
     print("Settings: ~/.config/frame-hev/environment")
     print("Remove:   ~/.local/bin/frame-hev uninstall")
@@ -192,11 +259,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true", help="only use verified local audio")
     parser.add_argument("--source-dir", type=Path, help="import loose WAV files from an installed Half-Life game")
+    parser.add_argument("--single-action", choices=ACTIONS, metavar="ACTION",
+                        help="one-press action (fresh install default: sleep)")
+    parser.add_argument("--double-action", choices=ACTIONS, metavar="ACTION",
+                        help="double-press action (fresh install default: announce)")
+    parser.add_argument("--long-action", choices=ACTIONS, metavar="ACTION",
+                        help="hold action (fresh install default: power-menu)")
     args = parser.parse_args()
+    actions = {gesture: value for gesture, value in (
+        ("single", args.single_action), ("double", args.double_action), ("long", args.long_action))
+        if value is not None}
     try:
-        install(offline=args.offline, source_dir=args.source_dir)
+        install(offline=args.offline, source_dir=args.source_dir, actions=actions)
         return 0
-    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print(f"\nFrame HEV could not be installed: {error}", file=sys.stderr)
         return 1
 

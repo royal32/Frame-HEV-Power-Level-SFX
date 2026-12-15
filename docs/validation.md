@@ -221,3 +221,22 @@ not measurements of headset-wide CPU use, physical CPU wakeups, or battery
 runtime. Physical power-mode sleep/wake was user-confirmed. Aux resume remains
 verified through virtual input and private-bus signals, rather than a physical
 aux test. The published v0.1.2 assets were not replaced.
+
+## Custom gesture bindings
+
+Validated on the development Deck and the Frame on December 15, 2026.
+
+- All 88 Python tests pass on both hosts. New coverage includes gesture-to-action
+  mapping, custom action validation, environment-file merging, permission and
+  comment preservation, and installer rollback after a failed startup.
+- `tools/smoke_input.py` passed on the Frame with the default bindings and the
+  renamed gesture logs: double tap announced, single tap selected sleep, and hold
+  selected the power menu. Actions were dry-run on a virtual device.
+- A second virtual-input run used
+  `--single-action announce --double-action sleep --long-action power-menu` and
+  recorded each custom gesture exactly once, with no physical power events.
+- `bash -n install.sh`, `py_compile`, and `git diff --check` pass. Windows
+  PowerShell argument forwarding was reviewed but not executed on Windows.
+- Not yet checked: a real Frame install/update with action flags, and physical
+  power-button presses using custom bindings. The release version was not bumped
+  and no package was published.
