@@ -319,37 +319,66 @@ Validated on the Deck and the Frame on December 15, 2026.
 
 Validated on the Deck and Frame on December 15, 2026.
 
-- All 150 Python tests pass on both hosts. New coverage includes line-power
+- All 156 Python tests pass on both hosts. New coverage includes line-power
   `online` detection at 100% (`Full`), battery-status fallback, false-to-true
-  plug transitions without a startup sound, coalesced UPower changes, a failed
-  UPower subscription falling back to polling, loop/fade generation for 8-bit
-  and 16-bit PCM, mixing the charger start cue under a hum fade-in, delaying
-  the loop until the cue is nearly finished, matching PCM formats, fade
-  disable, generated-file caching, bounded effect submission, dry-run
-  behavior, and the dedicated playback worker.
-- A clean fetch downloaded and verified all 36 clips, including the charger
-  loop and start cue. The real `items/suitcharge1.wav` asset is 22,974 bytes,
-  22,731 frames, unsigned 8-bit mono 11025 Hz, SHA-256
+  plug transitions without a startup sound, true-to-false unplug transitions,
+  full-charge arming after a below-100% reading, coalesced UPower changes, a
+  failed UPower subscription falling back to polling, raw streamed generation
+  for 8-bit and 16-bit PCM, mixing the charger start cue under a hum fade-in,
+  delaying the hum until the cue is nearly finished, total-loop timing,
+  immediate fade-out when the fade covers the loop, matching PCM formats,
+  fade disable, no generated charger files, bounded effect submission,
+  cancellation when the charger disconnects, the full-charge phrase, the
+  unplug cue, dry-run behavior, and the dedicated streaming/event workers.
+- A clean fetch downloaded and verified all 37 clips, including the charger
+  loop, start cue, and charger-off cue. The real `items/suitcharge1.wav` asset
+  is 22,974 bytes, 22,731 frames, unsigned 8-bit mono 11025 Hz, SHA-256
   `90e3f34e5ac1bf0fbff37eed4ada54aaa7f694bbe97af7e2951369b876ca3d0f`.
   The real `items/suitchargeok1.wav` start cue is 16,412 bytes, 16,285 frames,
   the same PCM format, SHA-256
   `00baad51adaa3f5d6664e85ae5442221db6818bfd85124c164324d22f6723ab2`.
-  The default 5000 ms hum plus 5000 ms fade generated a 123,779-frame WAV: the
-  16,285-frame start cue stayed at full volume while a 2,756-frame hum
-  crossfade began under its tail, followed by the hum loop and the five-second
-  fade. The final sample was the 8-bit silence value; a 0 ms fade ended after
-  the start cue and hum loop.
-- `frame_hev.py doctor` against the copied Frame assets reported `ok: true`,
-  32 verified voice clips, and both charger clips at 11025 Hz with the 5000 ms
-  loop and fade defaults.
+  The charger-off cue is 6,724 bytes, 6,597 frames (0.60 s), the same PCM
+  format, SHA-256
+  `1a9c2476160f1eb86a89a120210a68a2c399a6053a03cc24abfdcb78b4440b61`.
+  With the 5000 ms loop and 5000 ms fade defaults, the streamed sequence is
+  68,654 frames (6.227 s): the 16,285-frame start cue stays at full volume, the
+  hum starts 2,756 frames before the cue ends and fades in under its tail, and
+  the fade-out begins at the end of the fade-in and runs for 52,369 frames.
+  The final sample is the 8-bit silence value (128). A 0 ms fade keeps the hum
+  at full volume through the loop end.
+- A raw `pw-play --raw --format=u8 --rate=11025 --channels=1 --volume=0 -`
+  run on the Frame consumed the full 68,654-byte generated stream and exited
+  0. This verifies the streaming command and format before the audible replay.
+- The unplug cue stops the active hum before playing
+  `items/suitchargeno1.wav`. The full-charge sound assembles the existing
+  `power_level_is`, `onehundred`, and `percent` voice clips and fires only
+  after the connected battery has been observed below 100%, so an already-full
+  headset stays quiet at plug-in.
+- Deployed with `bash install.sh --host frame`. The installer fetched the new
+  charger-off clip (36 cached, 1 downloaded), the live settings were preserved
+  (`350` ms double tap, `1500` ms hold, volume `0.65`, charger sound on with
+  `5000` ms loop and fade), and `frame-hev doctor` reports `ok: true` with
+  `"streamed": true`, unplug and full-charge audio enabled, and the 100% phrase
+  `power_level_is onehundred percent`. The service restarted cleanly.
 - Plug detection reads line-power `online`, not battery `status=Charging`, so
   a charger connected at 100% still triggers. UPower
   `PropertiesChanged` wakes the input loop; a five-second sysfs check is the
   fallback. Starting the service while already connected does not play the
   effect.
 - `python3 -m py_compile`, `git diff --check`, and `bash -n install.sh` pass.
-  The live Frame service and its settings were not changed, and no package was
-  published.
-- The physical unplug/replug on the Frame was confirmed to trigger the charging
-  sound through the headset. The start-beep mix was added afterward; its
-  physical replay is the remaining check.
+  No package was published.
+- The physical streamed plug sequence was replayed on the Frame and confirmed
+  through the headset. Unplug/replug runs at 05:09 and 05:15 logged the
+  charger-off cue and new plug sequences with no playback warnings. The
+  full-charge event fired at 05:13:19 when the kernel gauge reached 100%
+  (`Full`): the log recorded `battery reached full while connected` and
+  `playing full sound`, and the user heard the 100% phrase. A second charge
+  from 99% after the 05:15 replug fired the phrase again at 05:15:45, while a
+  05:16 restart at 100% stayed silent as intended.
+- The final build was deployed at 05:13 with the same live settings, and
+  `doctor` again reports `ok: true`, the plug, start, unplug, and full-charge
+  paths, and `"streamed": true`. A direct run of the installed module at
+  volume 0 started the hum, called the unplug path after one second, stopped
+  the hum, played the off cue, and produced no warning. The user reported the
+  quick cutoff working; the cancellation path is also covered by the automated
+  tests.

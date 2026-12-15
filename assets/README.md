@@ -1,9 +1,12 @@
 # Original Half-Life HEV audio
 
 `manifest.json` records the original `sound/fvox/` WAV vocabulary used by the
-battery announcer, plus the `sound/items/suitchargeok1.wav` start cue and
-`sound/items/suitcharge1.wav` charging loop used when external power connects.
-Audio belongs to Valve and is separate from this project's application code.
+battery announcer, plus the `sound/items/suitchargeok1.wav` start cue,
+`sound/items/suitcharge1.wav` charging loop, and
+`sound/items/suitchargeno1.wav` charger-off cue used around external power.
+The full-charge confirmation reuses the existing `power_level_is`,
+`onehundred`, and `percent` clips. Audio belongs to Valve and is separate from
+this project's application code.
 Downloads are for the user's local use; do not publish the WAV files as
 project-owned audio.
 

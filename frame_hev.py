@@ -35,9 +35,13 @@ DEFAULT_BINDINGS = {"single": "announce", "double": "sleep", "long": "power-menu
 STEAM_ACTIONS = {"sleep": "short", "power-menu": "long"}
 DEFAULT_ASSETS = Path(__file__).resolve().parent / "assets" / "fvox"
 DEFAULT_CHARGE_SOUND = "on"
+DEFAULT_CHARGE_UNPLUG_SOUND = "on"
+DEFAULT_CHARGE_FULL_SOUND = "on"
 DEFAULT_CHARGE_LOOP_MS = 5000
 DEFAULT_CHARGE_FADE_MS = 5000
 CHARGE_FADE_IN_MS = 250
+CHARGE_CHUNK_FRAMES = 4096
+CHARGE_FORMATS = {1: "u8", 2: "s16"}
 CHARGE_POLL_SECONDS = 5.0
 DEFAULT_THRESHOLDS = "20,10,5"
 DEFAULT_THRESHOLD_POLL = 120.0
@@ -153,25 +157,36 @@ def parse_thresholds(text):
     return tuple(sorted(set(levels), reverse=True))
 
 
-def parse_charge_sound(value=None):
-    """Return whether plug-in charger audio is enabled."""
+def parse_switch(value, name, default="on"):
+    """Parse an on/off setting, accepting the aliases used by the service."""
     if isinstance(value, bool):
         return value
-    text = (value if value is not None else
-            os.environ.get("FRAME_HEV_CHARGE_SOUND", DEFAULT_CHARGE_SOUND)).strip().lower()
+    text = (value if value is not None else os.environ.get(name, default)).strip().lower()
     if text in ("on", "1", "true", "yes"):
         return True
     if text in ("off", "0", "false", "no", "none", "disabled"):
         return False
-    raise ValueError("FRAME_HEV_CHARGE_SOUND must be on or off")
+    raise ValueError(f"{name} must be on or off")
+
+
+def parse_charge_sound(value=None):
+    """Return whether plug-in charger audio is enabled."""
+    return parse_switch(value, "FRAME_HEV_CHARGE_SOUND", DEFAULT_CHARGE_SOUND)
+
+
+def switch_argument(name, default):
+    """Build an argparse type for a named on/off setting."""
+    def parse(value):
+        try:
+            return parse_switch(value, name, default)
+        except ValueError as error:
+            raise argparse.ArgumentTypeError(str(error)) from None
+    return parse
 
 
 def charge_sound_argument(value):
     """argparse type for the same aliases accepted in the environment file."""
-    try:
-        return parse_charge_sound(value)
-    except ValueError as error:
-        raise argparse.ArgumentTypeError(str(error)) from None
+    return switch_argument("FRAME_HEV_CHARGE_SOUND", DEFAULT_CHARGE_SOUND)(value)
 
 
 def parse_duration_ms(value, name, default, minimum):
@@ -194,6 +209,11 @@ def charge_asset(assets):
 def charge_start_asset(assets):
     """Locate the charger start cue beside the installed or source fvox directory."""
     return Path(assets).parent / "items" / "suitchargeok1.wav"
+
+
+def charge_unplug_asset(assets):
+    """Locate the charger-off cue beside the installed or source fvox directory."""
+    return Path(assets).parent / "items" / "suitchargeno1.wav"
 
 
 def parse_settings(text):
@@ -251,6 +271,9 @@ def settings_problem(text):
             return "FRAME_HEV_BATTERY_SOURCE must be kernel, steamvr, auto, or lowest."
         if "FRAME_HEV_CHARGE_SOUND" in values:
             parse_charge_sound(values["FRAME_HEV_CHARGE_SOUND"])
+        for name in ("FRAME_HEV_CHARGE_UNPLUG_SOUND", "FRAME_HEV_CHARGE_FULL_SOUND"):
+            if name in values:
+                parse_switch(values[name], name)
         if "FRAME_HEV_CHARGE_LOOP_MS" in values:
             parse_duration_ms(values["FRAME_HEV_CHARGE_LOOP_MS"], "FRAME_HEV_CHARGE_LOOP_MS",
                               DEFAULT_CHARGE_LOOP_MS, 100)
@@ -486,8 +509,8 @@ def read_external_power(root=None):
     return charging
 
 
-def apply_external_power(previous, current, submit):
-    """Update plug state and submit only on a false-to-true transition.
+def apply_external_power(previous, current, submit, unplug=None):
+    """Update plug state and submit only on real transitions.
 
     A missing reading leaves the previous state alone. Starting while already
     plugged in is silent because ``previous`` is initialized from sysfs.
@@ -496,7 +519,36 @@ def apply_external_power(previous, current, submit):
         return previous
     if current is True and previous is False:
         submit()
+    elif current is False and previous is True and unplug is not None:
+        unplug()
     return current
+
+
+def battery_full(root=None):
+    """Return whether the kernel gauge reports 100%, or None when unreadable."""
+    try:
+        _, percent = read_sysfs_battery(Path("/sys/class/power_supply") if root is None else root)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return percent >= 100
+
+
+def full_charge_transition(plugged, full, armed):
+    """Track a charge that starts below full and reaches 100% while connected.
+
+    ``armed`` becomes true only after seeing a non-full battery while plugged
+    in, so starting the service or plugging in an already-full headset stays
+    quiet. Returns ``(armed, notify)``.
+    """
+    if plugged is False:
+        return False, False
+    if plugged is not True or full is None:
+        return armed, False
+    if full is False:
+        return True, False
+    if armed:
+        return False, True
+    return armed, False
 
 
 class ThresholdWatcher:
@@ -595,92 +647,27 @@ def compose_wave(assets, percent, cache=None):
     return output
 
 
-def mix_pcm(base, overlay, width, offset=0):
-    """Mix an overlay into PCM bytes at a byte offset, saturating at full scale."""
-    offset = max(0, min(len(base), offset))
-    length = min(len(base) - offset, len(overlay))
-    if width == 1:
-        mixed = bytearray(base)
-        for index in range(length):
-            position = offset + index
-            mixed[position] = max(0, min(255, mixed[position] + overlay[index] - 128))
-        return bytes(mixed)
-    if offset % 2:
-        raise ValueError("16-bit PCM overlay offset must be even")
-    samples = array.array("h")
-    samples.frombytes(base)
-    start = array.array("h")
-    start.frombytes(overlay[:length])
-    if sys.byteorder != "little":
-        samples.byteswap()
-        start.byteswap()
-    sample_offset = offset // 2
-    for index, sample in enumerate(start):
-        position = sample_offset + index
-        samples[position] = max(-32768, min(32767, samples[position] + sample))
-    if sys.byteorder != "little":
-        samples.byteswap()
-    return samples.tobytes()
+def charge_audio(source, loop_ms=DEFAULT_CHARGE_LOOP_MS,
+                 fade_ms=DEFAULT_CHARGE_FADE_MS, start_source=None,
+                 chunk_frames=CHARGE_CHUNK_FRAMES):
+    """Return the PCM format and a generator for the charger sequence.
 
-
-def apply_gain(pcm, width, channels, first_frame, frame_count, fade_in):
-    """Apply a linear-cosine gain envelope to a run of PCM frames."""
-    frame_bytes = channels * width
-    total_frames = len(pcm) // frame_bytes
-    first_frame = max(0, min(total_frames, first_frame))
-    frame_count = max(0, min(frame_count, total_frames - first_frame))
-    if not frame_count:
-        return pcm
-    divisor = max(1, frame_count - 1)
-
-    def gain_at(frame):
-        if frame_count == 1:
-            return 0.0
-        phase = math.pi * frame / divisor
-        return 0.5 * (1 - math.cos(phase)) if fade_in else 0.5 * (1 + math.cos(phase))
-
-    if width == 1:
-        data = bytearray(pcm)
-        for frame in range(frame_count):
-            gain = gain_at(frame)
-            base = (first_frame + frame) * channels
-            for channel in range(channels):
-                position = base + channel
-                data[position] = max(0, min(255, int(round(128 + (data[position] - 128) * gain))))
-        return bytes(data)
-    samples = array.array("h")
-    samples.frombytes(pcm)
-    if sys.byteorder != "little":
-        samples.byteswap()
-    for frame in range(frame_count):
-        gain = gain_at(frame)
-        base = (first_frame + frame) * channels
-        for channel in range(channels):
-            position = base + channel
-            samples[position] = int(round(samples[position] * gain))
-    if sys.byteorder != "little":
-        samples.byteswap()
-    return samples.tobytes()
-
-
-def compose_charge_sound(source, loop_ms=DEFAULT_CHARGE_LOOP_MS,
-                         fade_ms=DEFAULT_CHARGE_FADE_MS, cache=None,
-                         start_source=None):
-    """Play the start cue, fade in the hum, loop it, then fade it out.
-
-    ``loop_ms`` is the hum duration after the cue and before the fade-out.
-    When a start cue is supplied, the hum begins ``CHARGE_FADE_IN_MS`` before
-    the cue ends and fades in under its tail. The fade-out is added after the
-    loop and disabled when ``fade_ms`` is zero.
+    The start cue plays at full volume while the hum begins underneath its tail
+    and fades in. ``loop_ms`` is the total hum duration. If the configured fade
+    covers the remaining loop, it begins as soon as the fade-in finishes;
+    otherwise it begins in time to finish at the end of the loop. No audio is
+    written to disk.
     """
     source = Path(source)
-    fmt, frames = read_pcm(source)
+    fmt, hum = read_pcm(source)
     channels, width, rate = fmt
     frame_bytes = channels * width
-    if width not in (1, 2):
+    if width not in CHARGE_FORMATS:
         raise ValueError(f"{source}: charger sound must use 8-bit or 16-bit PCM")
-    if not frames:
+    if not hum:
         raise ValueError(f"{source}: charger sound is empty")
+    if chunk_frames < 1:
+        raise ValueError("charger chunk size must be positive")
     if start_source is not None:
         start_source = Path(start_source)
         start_fmt, start_frames = read_pcm(start_source)
@@ -689,51 +676,90 @@ def compose_charge_sound(source, loop_ms=DEFAULT_CHARGE_LOOP_MS,
         start_frame_count = len(start_frames) // frame_bytes
     else:
         start_frame_count = 0
+        start_frames = b""
     loop_frames = max(1, int(round(rate * loop_ms / 1000)))
     fade_frames = max(0, int(round(rate * fade_ms / 1000)))
     fade_in_frames = (min(int(round(rate * CHARGE_FADE_IN_MS / 1000)),
                           loop_frames, start_frame_count)
                       if start_source is not None else 0)
     hum_start = start_frame_count - fade_in_frames
-    hum_frames = loop_frames + fade_frames
-    total_frames = max(start_frame_count, hum_start + hum_frames)
-    silence = 128 if width == 1 else 0
-    output = bytearray(bytes([silence]) * (total_frames * frame_bytes))
-    if start_source is not None:
-        output[:len(start_frames)] = start_frames
-    hum_bytes = hum_frames * frame_bytes
-    hum = (frames * (hum_bytes // len(frames) + 1))[:hum_bytes]
-    if fade_in_frames:
-        hum = apply_gain(hum, width, channels, 0, fade_in_frames, True)
-    if fade_frames:
-        hum = apply_gain(hum, width, channels, loop_frames, fade_frames, False)
-    output = mix_pcm(output, hum, width, hum_start * frame_bytes)
+    total_frames = hum_start + loop_frames
+    hum_frame_count = len(hum) // frame_bytes
+    fade_start = (min(loop_frames, max(fade_in_frames, loop_frames - fade_frames))
+                  if fade_frames else loop_frames)
+    fade_out_frames = loop_frames - fade_start if fade_frames else 0
 
-    digest = hashlib.sha256()
-    digest.update(b"charge-v3")
-    digest.update(source.read_bytes())
-    if start_source is not None:
-        digest.update(b"\0start\0")
-        digest.update(start_source.read_bytes())
-    digest.update(repr((fmt, loop_ms, fade_ms, CHARGE_FADE_IN_MS)).encode())
-    cache = Path(cache) if cache else Path.home() / ".cache/frame-hev"
-    cache.mkdir(parents=True, exist_ok=True)
-    destination = cache / f"charge-{digest.hexdigest()[:24]}.wav"
-    if destination.exists():
-        return destination
-    fd, temporary = tempfile.mkstemp(prefix=".charge-", suffix=".wav", dir=cache)
-    os.close(fd)
-    try:
-        with wave.open(temporary, "wb") as target:
-            target.setnchannels(channels)
-            target.setsampwidth(width)
-            target.setframerate(rate)
-            target.writeframes(bytes(output))
-        os.replace(temporary, destination)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
-    return destination
+    def gain_at(frame):
+        if fade_in_frames and frame < fade_in_frames:
+            if fade_in_frames == 1:
+                return 0.0
+            return 0.5 * (1 - math.cos(math.pi * frame / (fade_in_frames - 1)))
+        if fade_out_frames and frame >= fade_start:
+            if fade_out_frames == 1:
+                return 0.0
+            return 0.5 * (1 + math.cos(math.pi * (frame - fade_start) /
+                                       (fade_out_frames - 1)))
+        return 1.0
+
+    def chunks():
+        if width == 1:
+            output = bytearray()
+            for frame in range(total_frames):
+                hum_frame = frame - hum_start
+                gain = gain_at(hum_frame) if 0 <= hum_frame < loop_frames else 0.0
+                hum_base = (hum_frame % hum_frame_count) * channels
+                start_base = frame * channels
+                for channel in range(channels):
+                    sample = start_frames[start_base + channel] if start_base < len(start_frames) else 128
+                    if 0 <= hum_frame < loop_frames:
+                        sample = 128 + (sample - 128) + int(round((hum[hum_base + channel] - 128) * gain))
+                    output.append(max(0, min(255, sample)))
+                if len(output) >= chunk_frames * frame_bytes:
+                    yield bytes(output)
+                    output.clear()
+            if output:
+                yield bytes(output)
+            return
+
+        hum_samples = array.array("h")
+        hum_samples.frombytes(hum)
+        if sys.byteorder != "little":
+            hum_samples.byteswap()
+        start_samples = array.array("h")
+        if start_frames:
+            start_samples.frombytes(start_frames)
+            if sys.byteorder != "little":
+                start_samples.byteswap()
+        output = array.array("h")
+        for frame in range(total_frames):
+            hum_frame = frame - hum_start
+            gain = gain_at(hum_frame) if 0 <= hum_frame < loop_frames else 0.0
+            hum_base = (hum_frame % hum_frame_count) * channels
+            start_base = frame * channels
+            for channel in range(channels):
+                sample = start_samples[start_base + channel] if start_base < len(start_samples) else 0
+                if 0 <= hum_frame < loop_frames:
+                    sample += int(round(hum_samples[hum_base + channel] * gain))
+                output.append(max(-32768, min(32767, sample)))
+            if len(output) >= chunk_frames * channels:
+                data = output.tobytes()
+                if sys.byteorder != "little":
+                    swapped = array.array("h")
+                    swapped.frombytes(data)
+                    swapped.byteswap()
+                    data = swapped.tobytes()
+                yield data
+                output = array.array("h")
+        if output:
+            data = output.tobytes()
+            if sys.byteorder != "little":
+                swapped = array.array("h")
+                swapped.frombytes(data)
+                swapped.byteswap()
+                data = swapped.tobytes()
+            yield data
+
+    return fmt, chunks()
 
 
 def ioctl_code(direction, number, size):
@@ -958,14 +984,21 @@ class ActionRunner:
         self.audio = queue.Queue(maxsize=1)
         self.steam = queue.Queue(maxsize=8)
         self.charge = queue.Queue(maxsize=1)
+        self.effects = queue.Queue(maxsize=4)
         self.errors = queue.Queue()
         self.stop = threading.Event()
+        self.charge_cancel = threading.Event()
+        self.charge_process = None
         self.processes = set()
         self.lock = threading.Lock()
         self.threads = [threading.Thread(target=self.work, args=(q,), daemon=True)
                         for q in (self.audio, self.steam)]
-        if getattr(args, "charge_sound", False) and not getattr(args, "dry_run", False):
+        dry_run = getattr(args, "dry_run", False)
+        if getattr(args, "charge_sound", False) and not dry_run:
             self.threads.append(threading.Thread(target=self.charge_work, daemon=True))
+        if (getattr(args, "charge_unplug_sound", False)
+                or getattr(args, "charge_full_sound", False)) and not dry_run:
+            self.threads.append(threading.Thread(target=self.effect_work, daemon=True))
         for thread in self.threads:
             thread.start()
 
@@ -1002,10 +1035,52 @@ class ActionRunner:
         if getattr(self.args, "dry_run", False):
             LOG.info("charger: external power connected; sound skipped (dry run)")
             return
+        self.charge_cancel.clear()
         try:
             self.charge.put_nowait(suspend_offset())
         except queue.Full:
             LOG.info("charger: sound already queued or playing")
+
+    def stop_charge(self):
+        """Cancel a running hum and discard any plug event waiting behind it."""
+        self.charge_cancel.set()
+        with self.lock:
+            process = self.charge_process
+            if process is not None and process.poll() is None:
+                process.terminate()
+        while True:
+            try:
+                self.charge.get_nowait()
+            except queue.Empty:
+                break
+            else:
+                self.charge.task_done()
+
+    def submit_unplug(self):
+        """Stop the hum and queue the charger-off cue on external power loss."""
+        self.stop_charge()
+        if not getattr(self.args, "charge_unplug_sound", False):
+            return
+        if getattr(self.args, "dry_run", False):
+            LOG.info("charger: external power disconnected; unplug sound skipped (dry run)")
+            return
+        try:
+            self.effects.put_nowait(("unplug", suspend_offset()))
+        except queue.Full:
+            LOG.info("charger: unplug sound already queued")
+
+    def submit_full(self):
+        """Queue the HEV 100% confirmation once after a charge completes."""
+        if not getattr(self.args, "charge_full_sound", False):
+            return
+        if getattr(self.args, "dry_run", False):
+            LOG.info("charger: full charge reached; sound skipped (dry run)")
+            return
+        self.stop_charge()
+        try:
+            self.effects.put_nowait(("full", suspend_offset()))
+        except queue.Full:
+            LOG.info("charger: full-charge sound already queued")
 
     def execute(self, command, timeout, marker):
         with self.lock:
@@ -1026,6 +1101,53 @@ class ActionRunner:
                 process.wait()
             with self.lock:
                 self.processes.discard(process)
+
+    def play_stream(self, command, chunks, timeout, marker, cancel=None, charge=False):
+        """Feed generated PCM chunks to a player without a prebaked WAV."""
+        with self.lock:
+            if self.stop.is_set():
+                return
+            if cancel is not None and cancel.is_set():
+                LOG.info("streamed audio skipped: cancelled")
+                return
+            if stale_action(marker):
+                LOG.info("queued action skipped: system resumed before execution")
+                return
+            process = subprocess.Popen(command, stdin=subprocess.PIPE)
+            self.processes.add(process)
+            if charge:
+                self.charge_process = process
+        try:
+            try:
+                for chunk in chunks:
+                    if (self.stop.is_set() or stale_action(marker)
+                            or (cancel is not None and cancel.is_set())):
+                        LOG.info("streamed audio interrupted")
+                        break
+                    process.stdin.write(chunk)
+            except BrokenPipeError:
+                pass  # The player exited; the wait below reports its status.
+            finally:
+                try:
+                    process.stdin.close()
+                except (BrokenPipeError, OSError, ValueError):
+                    pass
+            process.wait(timeout=timeout)
+            if process.returncode and not (self.stop.is_set()
+                                           or (cancel is not None and cancel.is_set())):
+                raise RuntimeError(f"command exited with status {process.returncode}: {command[0]}")
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            with self.lock:
+                self.processes.discard(process)
+                if charge and self.charge_process is process:
+                    self.charge_process = None
 
     def work(self, tasks):
         while not self.stop.is_set():
@@ -1073,6 +1195,9 @@ class ActionRunner:
                 self.charge.task_done()
                 return
             try:
+                if self.charge_cancel.is_set():
+                    LOG.info("charger sound skipped: external power disconnected")
+                    continue
                 if stale_action(marker):
                     LOG.info("charger sound skipped: queued before resume")
                     continue
@@ -1083,18 +1208,52 @@ class ActionRunner:
                                                                    DEFAULT_ASSETS)))
                 loop_ms = getattr(self.args, "charge_loop_ms", DEFAULT_CHARGE_LOOP_MS)
                 fade_ms = getattr(self.args, "charge_fade_ms", DEFAULT_CHARGE_FADE_MS)
-                path = compose_charge_sound(source, loop_ms, fade_ms,
-                                            start_source=start_source)
+                fmt, chunks = charge_audio(source, loop_ms, fade_ms,
+                                           start_source=start_source)
+                channels, width, rate = fmt
+                command = ["pw-play", "--raw", f"--format={CHARGE_FORMATS[width]}",
+                           f"--rate={rate}", f"--channels={channels}",
+                           f"--volume={getattr(self.args, 'volume', 0.65)}",
+                           "--latency=50ms", "-"]
                 LOG.info("charger: playing start cue, then %.1f s hum and %.1f s fade",
                          loop_ms / 1000, fade_ms / 1000)
-                self.execute(["pw-play", f"--volume={getattr(self.args, 'volume', 0.65)}",
-                              str(path)], 30, marker)
+                timeout = max(30.0, (loop_ms + fade_ms + CHARGE_FADE_IN_MS) / 1000 + 10)
+                self.play_stream(command, chunks, timeout, marker,
+                                 cancel=self.charge_cancel, charge=True)
             except Exception as error:
                 # Charger audio is decorative; never take the power button down
-                # just because a WAV or playback command is unavailable.
+                # just because an asset or playback command is unavailable.
                 LOG.warning("charger sound failed: %s", error)
             finally:
                 self.charge.task_done()
+
+    def effect_work(self):
+        """Play short charger events without blocking the plug/hum worker."""
+        while not self.stop.is_set():
+            item = self.effects.get()
+            if item is None:
+                self.effects.task_done()
+                return
+            kind, marker = item
+            try:
+                if stale_action(marker):
+                    LOG.info("charger: %s sound skipped: queued before resume", kind)
+                    continue
+                if kind == "unplug":
+                    path = getattr(self.args, "charge_unplug_file",
+                                   charge_unplug_asset(getattr(self.args, "assets",
+                                                              DEFAULT_ASSETS)))
+                elif kind == "full":
+                    path = compose_wave(getattr(self.args, "assets", DEFAULT_ASSETS), 100)
+                else:
+                    raise ValueError(f"unknown charger event: {kind}")
+                LOG.info("charger: playing %s sound", kind)
+                self.execute(["pw-play", f"--volume={getattr(self.args, 'volume', 0.65)}",
+                              str(path)], 30, marker)
+            except Exception as error:
+                LOG.warning("charger: %s sound failed: %s", kind, error)
+            finally:
+                self.effects.task_done()
 
     def close(self):
         self.stop.set()
@@ -1102,7 +1261,7 @@ class ActionRunner:
             for process in self.processes:
                 if process.poll() is None:
                     process.terminate()
-        for tasks in (self.audio, self.steam, self.charge):
+        for tasks in (self.audio, self.steam, self.charge, self.effects):
             try:
                 tasks.put_nowait(None)
             except queue.Full:
@@ -1189,9 +1348,12 @@ def run(args):
                 raise RuntimeError("pw-play and the Steam executable are required")
             preparing_for_sleep()  # Verify logind before taking ownership of power.
         charge_enabled = bool(getattr(args, "charge_sound", False))
+        args.charge_unplug_sound = charge_enabled and bool(getattr(args, "charge_unplug_sound", False))
+        args.charge_full_sound = charge_enabled and bool(getattr(args, "charge_full_sound", False))
         if charge_enabled:
             args.charge_file = charge_asset(args.assets)
             args.charge_start_file = charge_start_asset(args.assets)
+            args.charge_unplug_file = charge_unplug_asset(args.assets)
             if not args.dry_run:
                 try:
                     loop_format = read_pcm(args.charge_file)[0]
@@ -1201,6 +1363,13 @@ def run(args):
                 except (OSError, ValueError, wave.Error) as error:
                     LOG.warning("charger sound unavailable (%s); continuing without it", error)
                     charge_enabled = False
+                    args.charge_unplug_sound = args.charge_full_sound = False
+                if args.charge_unplug_sound:
+                    try:
+                        read_pcm(args.charge_unplug_file)
+                    except (OSError, ValueError, wave.Error) as error:
+                        LOG.warning("charger unplug sound unavailable (%s); continuing without it", error)
+                        args.charge_unplug_sound = False
         args.charge_sound = charge_enabled
         key = KEY_POWER if args.button == "power" else KEY_AUX
         fd = wake_r = wake_w = None
@@ -1247,17 +1416,26 @@ def run(args):
             guard_until, dropping, buffer = 0.0, False, b""
             sleeping = False
             plugged = read_external_power() if charge_enabled else None
+            full_armed = (charge_enabled and args.charge_full_sound and plugged is True
+                          and battery_full() is False)
             next_charge_poll = time.monotonic() + CHARGE_POLL_SECONDS if charge_enabled else None
 
             def check_charge():
-                nonlocal plugged, next_charge_poll
+                nonlocal plugged, full_armed, next_charge_poll
                 current = read_external_power()
                 previous = plugged
                 if LOG.isEnabledFor(logging.DEBUG):
                     LOG.debug("charger poll external_power=%s previous=%s", current, previous)
-                plugged = apply_external_power(previous, current, runner.submit_charge)
+                plugged = apply_external_power(previous, current, runner.submit_charge,
+                                               runner.submit_unplug)
                 if plugged is not None and plugged != previous:
                     LOG.info("charger: external power %s", "connected" if plugged else "disconnected")
+                if charge_enabled and args.charge_full_sound:
+                    full = battery_full() if plugged is True else None
+                    full_armed, notify = full_charge_transition(plugged, full, full_armed)
+                    if notify:
+                        LOG.info("charger: battery reached full while connected")
+                        runner.submit_full()
                 next_charge_poll = time.monotonic() + CHARGE_POLL_SECONDS
 
             def update_resume():
@@ -1387,12 +1565,23 @@ def doctor(args):
         report["thresholds"] = {"error": str(error)}
     try:
         enabled = parse_charge_sound(os.environ.get("FRAME_HEV_CHARGE_SOUND", DEFAULT_CHARGE_SOUND))
+        unplug_enabled = enabled and parse_switch(
+            os.environ.get("FRAME_HEV_CHARGE_UNPLUG_SOUND"), "FRAME_HEV_CHARGE_UNPLUG_SOUND",
+            DEFAULT_CHARGE_UNPLUG_SOUND)
+        full_enabled = enabled and parse_switch(
+            os.environ.get("FRAME_HEV_CHARGE_FULL_SOUND"), "FRAME_HEV_CHARGE_FULL_SOUND",
+            DEFAULT_CHARGE_FULL_SOUND)
         source = charge_asset(args.assets)
         start_source = charge_start_asset(args.assets)
+        unplug_source = charge_unplug_asset(args.assets)
         charge = {
             "enabled": enabled,
             "path": str(source),
             "start_path": str(start_source),
+            "unplug_enabled": unplug_enabled,
+            "unplug_path": str(unplug_source),
+            "full_enabled": full_enabled,
+            "full_phrase": " ".join(phrase(100)),
             "loop_ms": parse_duration_ms(os.environ.get("FRAME_HEV_CHARGE_LOOP_MS"),
                                          "FRAME_HEV_CHARGE_LOOP_MS",
                                          DEFAULT_CHARGE_LOOP_MS, 100),
@@ -1400,6 +1589,7 @@ def doctor(args):
                                          "FRAME_HEV_CHARGE_FADE_MS",
                                          DEFAULT_CHARGE_FADE_MS, 0),
             "fade_in_ms": CHARGE_FADE_IN_MS,
+            "streamed": True,
         }
         if enabled:
             fmt, _ = read_pcm(source)
@@ -1407,6 +1597,8 @@ def doctor(args):
             if start_fmt != fmt:
                 raise ValueError("charger loop and start cue PCM formats differ")
             charge["channels"], charge["sample_width"], charge["sample_rate"] = fmt
+            if unplug_enabled:
+                read_pcm(unplug_source)
         report["charge_sound"] = charge
     except (OSError, ValueError, wave.Error) as error:
         report["charge_sound"] = {"error": str(error)}
@@ -1451,10 +1643,22 @@ def parser():
             child.add_argument("--resume-guard-ms", type=float, default=1000)
             child.add_argument("--charge-sound", type=charge_sound_argument,
                                default=os.environ.get("FRAME_HEV_CHARGE_SOUND", DEFAULT_CHARGE_SOUND),
-                               help="play the HEV charging-station loop when external power connects; on or off")
+                               help="master switch for charger audio; on or off")
+            child.add_argument("--charge-unplug-sound",
+                               type=switch_argument("FRAME_HEV_CHARGE_UNPLUG_SOUND",
+                                                    DEFAULT_CHARGE_UNPLUG_SOUND),
+                               default=os.environ.get("FRAME_HEV_CHARGE_UNPLUG_SOUND",
+                                                      DEFAULT_CHARGE_UNPLUG_SOUND),
+                               help="play the charger-off cue when external power disconnects")
+            child.add_argument("--charge-full-sound",
+                               type=switch_argument("FRAME_HEV_CHARGE_FULL_SOUND",
+                                                    DEFAULT_CHARGE_FULL_SOUND),
+                               default=os.environ.get("FRAME_HEV_CHARGE_FULL_SOUND",
+                                                      DEFAULT_CHARGE_FULL_SOUND),
+                               help="announce HEV power level 100 when a charge completes")
             child.add_argument("--charge-loop-ms", type=float,
                                default=os.environ.get("FRAME_HEV_CHARGE_LOOP_MS", DEFAULT_CHARGE_LOOP_MS),
-                               help="total charger sound length in milliseconds")
+                               help="total charger hum length in milliseconds")
             child.add_argument("--charge-fade-ms", type=float,
                                default=os.environ.get("FRAME_HEV_CHARGE_FADE_MS", DEFAULT_CHARGE_FADE_MS),
                                help="charger sound fade-out length in milliseconds; 0 disables the fade")
@@ -1489,6 +1693,12 @@ def main(argv=None):
             arg_parser.error("timings require 0 < debounce < double-tap < long-hold and nonnegative resume guard")
         try:
             args.charge_sound = parse_charge_sound(args.charge_sound)
+            args.charge_unplug_sound = parse_switch(args.charge_unplug_sound,
+                                                    "FRAME_HEV_CHARGE_UNPLUG_SOUND",
+                                                    DEFAULT_CHARGE_UNPLUG_SOUND)
+            args.charge_full_sound = parse_switch(args.charge_full_sound,
+                                                  "FRAME_HEV_CHARGE_FULL_SOUND",
+                                                  DEFAULT_CHARGE_FULL_SOUND)
             args.charge_loop_ms = parse_duration_ms(args.charge_loop_ms, "FRAME_HEV_CHARGE_LOOP_MS",
                                                     DEFAULT_CHARGE_LOOP_MS, 100)
             args.charge_fade_ms = parse_duration_ms(args.charge_fade_ms, "FRAME_HEV_CHARGE_FADE_MS",

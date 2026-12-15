@@ -371,6 +371,16 @@
       "sample_rate_hz": 11025,
       "frames": 16285,
       "sha256": "00baad51adaa3f5d6664e85ae5442221db6818bfd85124c164324d22f6723ab2"
+    },
+    {
+      "path": "items/suitchargeno1.wav",
+      "url": "https://hl1sfx.com/download/items/suitchargeno1.wav",
+      "bytes": 6724,
+      "channels": 1,
+      "sample_width_bytes": 1,
+      "sample_rate_hz": 11025,
+      "frames": 6597,
+      "sha256": "1a9c2476160f1eb86a89a120210a68a2c399a6053a03cc24abfdcb78b4440b61"
     }
   ]
 }

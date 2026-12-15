@@ -210,9 +210,11 @@ Edit `~/.config/frame-hev/environment`, then run
 | `FRAME_HEV_THRESHOLDS` | `20,10,5` | Levels announced automatically while discharging, or `off` |
 | `FRAME_HEV_THRESHOLD_POLL` | `120` | Seconds between battery checks for those announcements |
 | `FRAME_HEV_BATTERY_SOURCE` | `kernel` | `kernel` (OS gauge), `steamvr` (Steam's display), `auto`, or `lowest` |
-| `FRAME_HEV_CHARGE_SOUND` | `on` | Play the charging-station start beeps and hum when external power connects; `off` disables it |
-| `FRAME_HEV_CHARGE_LOOP_MS` | `5000` | Hum duration after the start cue and before the fade-out |
-| `FRAME_HEV_CHARGE_FADE_MS` | `5000` | Fade-out length after the hum loop; `0` disables the fade |
+| `FRAME_HEV_CHARGE_SOUND` | `on` | Master switch for all charger audio; `off` disables the plug, unplug, and full-charge sounds |
+| `FRAME_HEV_CHARGE_UNPLUG_SOUND` | `on` | Play the charger-off cue when external power disconnects |
+| `FRAME_HEV_CHARGE_FULL_SOUND` | `on` | Announce HEV power level 100 once a connected charge finishes |
+| `FRAME_HEV_CHARGE_LOOP_MS` | `5000` | Total hum length; with the default fade, the fade-out begins when the 250 ms fade-in ends |
+| `FRAME_HEV_CHARGE_FADE_MS` | `5000` | Fade-out length, shortened if needed to finish with the loop; `0` disables the fade |
 | `FRAME_HEV_UPDATE_REPO` | `SolacianAllie/Frame-HEV-Power-Level-SFX` | GitHub repository checked for updates |
 
 Aux mode also allows the button's normal action to occur. Power mode is the
@@ -269,22 +271,34 @@ remove the line when you are done.
 Connecting the charger plays both original Half-Life charging-station clips.
 The start beeps (`sound/items/suitchargeok1.wav`) play first at full volume.
 The hum (`sound/items/suitcharge1.wav`) begins 250 ms before the beeps finish
-and fades in under their tail. It then loops for `FRAME_HEV_CHARGE_LOOP_MS`
-before fading out over `FRAME_HEV_CHARGE_FADE_MS`. Both default to five
-seconds, so the default effect is roughly 1.5 seconds of beeps, five seconds of
-hum, and a five-second fade. Set the fade to `0` to end at full volume
-immediately after the loop.
+and fades in under their tail. `FRAME_HEV_CHARGE_LOOP_MS` sets the total hum
+length. With the default five-second loop and five-second fade, the fade-out
+begins as soon as the fade-in finishes, so there is no full-volume hold: the
+whole effect is roughly 1.5 seconds of beeps and another 4.75 seconds of fading
+hum. A shorter fade starts later so it still finishes at the end of the loop,
+and `FRAME_HEV_CHARGE_FADE_MS=0` keeps the hum at full volume until the loop
+ends.
 
-The sound is triggered by a line/USB supply reporting `online=1`, not by the
-battery's `Charging` status. That matters at 100% (`Full`), when the battery is
-no longer charging but the charger is still connected. UPower property changes
-wake the service immediately; a five-second sysfs check covers systems where
-the signal is missing. Starting the service while already plugged in is silent.
+The hum is mixed and streamed at runtime rather than written to a prebaked WAV,
+so the configured loop length takes effect on the next restart without
+generating a full-length file. The sound is triggered by a line/USB supply
+reporting `online=1`, not by the battery's `Charging` status. That matters at
+100% (`Full`), when the battery is no longer charging but the charger is still
+connected. UPower property changes wake the service immediately; a five-second
+sysfs check covers systems where the signal is missing. Starting the service
+while already plugged in is silent.
 
-Set `FRAME_HEV_CHARGE_SOUND=off` to disable the effect entirely. Charger audio
-uses the same `FRAME_HEV_VOLUME` gain as announcements and plays on a separate
-worker, so it never blocks a power-button announcement. Apply changes with
-`~/.local/bin/frame-hev restart`.
+Unplugging stops the hum immediately and plays the charger-off cue
+(`sound/items/suitchargeno1.wav`). When a charge that began below 100% reaches
+full while connected, the HEV suit says “Power level is one hundred percent”
+using the original voice clips. That confirmation fires once, after the level
+has been observed below 100% during the connection, so plugging in an
+already-full headset stays quiet. Both events have individual switches, and
+`FRAME_HEV_CHARGE_SOUND=off` disables all charger audio.
+
+Charger audio uses the same `FRAME_HEV_VOLUME` gain as announcements and plays
+on separate workers, so it never blocks a power-button announcement. Apply
+changes with `~/.local/bin/frame-hev restart`.
 
 ## Updates
 
@@ -355,10 +369,11 @@ downloads and uses verified files already on the Frame. See
 - **No sound:** check headset volume, run `~/.local/bin/frame-hev announce`, then
   `~/.local/bin/frame-hev doctor` and `~/.local/bin/frame-hev logs`.
 - **No charger sound:** confirm `FRAME_HEV_CHARGE_SOUND=on` and run
-  `~/.local/bin/frame-hev doctor`; it reports the charger clip and settings.
-  The effect fires on a plug transition, so it stays silent when the service
-  starts while power is already connected. Set `FRAME_HEV_DEBUG=1` to log plug
-  polling.
+  `~/.local/bin/frame-hev doctor`; it reports the charger clips and settings.
+  The plug effect fires on a plug transition, so it stays silent when the
+  service starts while power is already connected. The full-charge voice only
+  fires after the level has been seen below 100% during that connection. Set
+  `FRAME_HEV_DEBUG=1` to log plug polling.
 - **Download or checksum error:** retry. A failed download does not replace a
   working installation. If the source remains unavailable, use a local game
   copy as described above.
