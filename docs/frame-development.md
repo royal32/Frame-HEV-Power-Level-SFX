@@ -44,7 +44,7 @@ The physical power device was named `pmic_pwrkey` and emitted `KEY_POWER` (`116`
 
 The `steamos` account had UID `1000` and membership in the `input` group. `/dev/uinput` was writable by that group (`crw-rw-r--`, group `input`). The native button daemon can remain running while an application takes `EVIOCGRAB` on the power device only. Grabbing unrelated input devices would also suppress their native handling.
 
-Battery percentage was available at `/sys/class/power_supply/max1720x_bat_7-36/capacity`. `pw-play` and `wpctl` were installed for PipeWire playback and audio inspection. These paths and permissions are device observations, not a promise about future firmware.
+Battery percentage was available at `/sys/class/power_supply/max1720x_bat_7-36/capacity`. The line-power supplies `pm8550b-charger` and `tcpm-source-psy-c400000.spmi:pmic@7:typec@2b00` report connection through `online` (`1` connected, `0` disconnected), including at 100% when the battery status is `Full`. UPower exposes those devices and marks `Online` as change-emitting. `pw-play` and `wpctl` were installed for PipeWire playback and audio inspection. These paths and permissions are device observations, not a promise about future firmware.
 
 ## Other discovered interfaces
 

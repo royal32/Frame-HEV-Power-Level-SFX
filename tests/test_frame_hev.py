@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import struct
 import tempfile
 import subprocess
 from types import SimpleNamespace
@@ -176,6 +177,43 @@ class SleepMonitorTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "sleep subscription failed"):
             monitor.process()
         monitor.close()
+
+    def test_power_watch_uses_a_second_match_and_coalesces_changes(self):
+        library = self.library()
+        matches, callbacks = [], []
+        def add_match(bus, slot, match, callback, userdata):
+            ctypes.cast(slot, ctypes.POINTER(ctypes.c_void_p))[0] = 42
+            matches.append(match)
+            callbacks.append(callback)
+            return 0
+        library.sd_bus_add_match.side_effect = add_match
+        with mock.patch.object(hev.ctypes, "CDLL", return_value=library):
+            monitor = hev.SleepMonitor(watch_power=True)
+        self.assertEqual(matches, [hev.SleepMonitor.MATCH, hev.SleepMonitor.POWER_MATCH])
+        callbacks[1](99, None, None)
+        callbacks[1](99, None, None)
+        self.assertTrue(monitor.take_power_changed())
+        self.assertFalse(monitor.take_power_changed())
+        monitor.close()
+        self.assertEqual(library.sd_bus_slot_unref.call_count, 2)
+
+    def test_power_watch_failure_falls_back_to_polling(self):
+        library = self.library()
+        calls = []
+        def add_match(bus, slot, match, callback, userdata):
+            calls.append(match)
+            if len(calls) == 1:
+                ctypes.cast(slot, ctypes.POINTER(ctypes.c_void_p))[0] = 42
+                return 0
+            return -13
+        library.sd_bus_add_match.side_effect = add_match
+        with (mock.patch.object(hev.ctypes, "CDLL", return_value=library),
+              self.assertLogs("frame-hev", level="WARNING")):
+            monitor = hev.SleepMonitor(watch_power=True)
+        self.assertFalse(monitor.power_watching)
+        self.assertEqual(calls, [hev.SleepMonitor.MATCH, hev.SleepMonitor.POWER_MATCH])
+        monitor.close()
+        library.sd_bus_slot_unref.assert_called_once()
 
 
 class BatteryTests(unittest.TestCase):
@@ -411,6 +449,145 @@ class AudioTests(unittest.TestCase):
                 hev.validate_assets(root)
 
 
+class ChargerTests(unittest.TestCase):
+    def source(self, root, *, width=1, channels=1, rate=8000, frames=800, value=None):
+        path = root / "suitcharge1.wav"
+        if width == 1:
+            sample = bytes([255 if value is None else value]) * channels
+        else:
+            sample = struct.pack("<h", 10_000 if value is None else value) * channels
+        with wave.open(str(path), "wb") as target:
+            target.setnchannels(channels)
+            target.setsampwidth(width)
+            target.setframerate(rate)
+            target.writeframes(sample * frames)
+        return path
+
+    def test_external_power_prefers_online_at_full_charge(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            battery = root / "max1720x_bat_7-36"
+            battery.mkdir()
+            (battery / "type").write_text("Battery\n")
+            (battery / "capacity").write_text("100\n")
+            (battery / "status").write_text("Full\n")
+            line = root / "pm8550b-charger"
+            line.mkdir()
+            (line / "type").write_text("Mains\n")
+            (line / "online").write_text("1\n")
+            self.assertIs(hev.read_external_power(root), True)
+            (line / "online").write_text("0\n")
+            self.assertIs(hev.read_external_power(root), False)
+            (battery / "status").write_text("Charging\n")
+            self.assertIs(hev.read_external_power(root), True)
+        self.assertIsNone(hev.read_external_power(Path("/nonexistent/power_supply")))
+
+    def test_external_power_falls_back_to_charging_status(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            battery = root / "battery"
+            battery.mkdir()
+            (battery / "type").write_text("Battery\n")
+            (battery / "capacity").write_text("55\n")
+            (battery / "status").write_text("Charging\n")
+            self.assertIs(hev.read_external_power(root), True)
+            (battery / "status").write_text("Discharging\n")
+            self.assertIs(hev.read_external_power(root), False)
+
+    def test_plug_transition_is_what_triggers_audio(self):
+        submitted = []
+        state = hev.apply_external_power(False, True, lambda: submitted.append("plug"))
+        self.assertEqual(submitted, ["plug"])
+        state = hev.apply_external_power(state, True, lambda: submitted.append("again"))
+        state = hev.apply_external_power(state, None, lambda: submitted.append("unknown"))
+        self.assertEqual(submitted, ["plug"])
+        self.assertIs(state, True)
+        self.assertIs(hev.apply_external_power(None, True, lambda: submitted.append("startup")), True)
+        self.assertEqual(submitted, ["plug"])
+
+    def test_loop_and_fade_generation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = self.source(root)
+            output = hev.compose_charge_sound(source, 1000, 500, root / "cache")
+            self.assertEqual(hev.read_pcm(output)[0], (1, 1, 8000))
+            frames = hev.read_pcm(output)[1]
+            self.assertEqual(len(frames), 8000)
+            self.assertEqual(frames[0], 255)
+            self.assertGreaterEqual(frames[4000], 250)
+            self.assertEqual(frames[-1], 128)
+            self.assertEqual(output, hev.compose_charge_sound(source, 1000, 500, root / "cache"))
+
+            plain = hev.compose_charge_sound(source, 500, 0, root / "cache")
+            self.assertEqual(hev.read_pcm(plain)[1], bytes([255]) * 4000)
+
+            self.source(root, value=200)
+            changed = hev.compose_charge_sound(source, 1000, 500, root / "cache")
+            self.assertNotEqual(changed, output)
+
+    def test_sixteen_bit_fade_reaches_silence(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = self.source(root, width=2, frames=800)
+            output = hev.compose_charge_sound(source, 500, 500, root / "cache")
+            frames = hev.read_pcm(output)[1]
+            samples = struct.unpack("<4000h", frames)
+            self.assertEqual(samples[0], 10_000)
+            self.assertEqual(samples[-1], 0)
+
+    def test_settings_and_parsers(self):
+        self.assertTrue(hev.parse_charge_sound("yes"))
+        self.assertFalse(hev.parse_charge_sound("off"))
+        with self.assertRaises(ValueError):
+            hev.parse_charge_sound("sometimes")
+        self.assertEqual(hev.parse_duration_ms("2500.4", "X", 5000, 0), 2500)
+        self.assertIsNone(hev.settings_problem(
+            "FRAME_HEV_CHARGE_SOUND=off\nFRAME_HEV_CHARGE_LOOP_MS=10000\n"
+            "FRAME_HEV_CHARGE_FADE_MS=0\n"))
+        for bad, expected in (("FRAME_HEV_CHARGE_SOUND=sometimes\n", "on or off"),
+                              ("FRAME_HEV_CHARGE_LOOP_MS=99\n", "between 100 and 600000"),
+                              ("FRAME_HEV_CHARGE_FADE_MS=-1\n", "between 0 and 600000")):
+            with self.subTest(bad=bad):
+                self.assertIn(expected, hev.settings_problem(bad))
+        with mock.patch.dict(os.environ, {
+                "FRAME_HEV_CHARGE_SOUND": "true",
+                "FRAME_HEV_CHARGE_LOOP_MS": "2500",
+                "FRAME_HEV_CHARGE_FADE_MS": "0"}, clear=True):
+            args = hev.parser().parse_args(["run"])
+        self.assertIs(args.charge_sound, True)
+        self.assertEqual((args.charge_loop_ms, args.charge_fade_ms), (2500.0, 0.0))
+
+    def test_submit_charge_is_bounded_and_playback_is_queued(self):
+        args = SimpleNamespace(button="power", dry_run=False, charge_sound=True,
+                               charge_file=Path("/charge.wav"), charge_loop_ms=1000,
+                               charge_fade_ms=500, volume=0.65)
+        with mock.patch.object(hev.threading, "Thread"):
+            runner = hev.ActionRunner(args)
+        with mock.patch.object(hev, "suspend_offset", return_value=4):
+            runner.submit_charge()
+            runner.submit_charge()
+        self.assertEqual(runner.charge.qsize(), 1)
+        self.assertEqual(runner.charge.get_nowait(), 4)
+        runner.charge.task_done()
+
+        runner.charge.put(7)
+        with (mock.patch.object(runner.stop, "is_set", side_effect=[False, True]),
+              mock.patch.object(hev, "stale_action", return_value=False),
+              mock.patch.object(hev, "compose_charge_sound", return_value=Path("/made.wav")),
+              mock.patch.object(runner, "execute") as execute):
+            runner.charge_work()
+        execute.assert_called_once_with(["pw-play", "--volume=0.65", "/made.wav"], 30, 7)
+        self.assertEqual(runner.charge.unfinished_tasks, 0)
+
+    def test_dry_run_charger_does_not_play(self):
+        args = SimpleNamespace(button="power", dry_run=True, charge_sound=True)
+        with mock.patch.object(hev.threading, "Thread"):
+            runner = hev.ActionRunner(args)
+        with self.assertLogs("frame-hev", level="INFO"):
+            runner.submit_charge()
+        self.assertTrue(runner.charge.empty())
+
+
 class DeviceTests(unittest.TestCase):
     def test_resolves_by_name_and_refuses_other_keys(self):
         inventory = [{"path": "/dev/input/event8", "name": "pmic_pwrkey", "keys": [116]}]
@@ -427,13 +604,15 @@ class DeviceTests(unittest.TestCase):
 
 
 class RuntimeSafetyTests(unittest.TestCase):
-    def exercise_runtime(self, steps, *, button="power", expected_error=KeyboardInterrupt):
+    def exercise_runtime(self, steps, *, button="power", expected_error=KeyboardInterrupt,
+                         charge_sound=False):
         """Drive actual run() with independently readable bus/input/quit fds."""
         state = {"now": 1.0, "offset": 0.0, "data": b"", "transitions": []}
         handlers, waits = {}, []
         monitor, runner = mock.Mock(), mock.Mock()
         monitor.process.side_effect = lambda: state.pop("transitions", [])
         monitor.wait_state.return_value = (96, hev.select.POLLIN, None)
+        monitor.take_power_changed.return_value = False
         runner.errors = hev.queue.Queue()
 
         def wait(readers, writers, errors, timeout):
@@ -456,7 +635,9 @@ class RuntimeSafetyTests(unittest.TestCase):
             args = SimpleNamespace(button=button, dry_run=True, device=None, device_name=None,
                                    lock_file=Path(temporary)/"runtime.lock", double_tap_ms=350,
                                    long_hold_ms=1000, debounce_ms=25, resume_guard_ms=1000,
-                                   thresholds=(), threshold_poll=120)
+                                   thresholds=(), threshold_poll=120, charge_sound=charge_sound,
+                                   charge_loop_ms=5000, charge_fade_ms=5000, volume=0.65,
+                                   assets=Path(temporary)/"assets"/"fvox")
             with (mock.patch.object(hev.Path, "home", return_value=Path(temporary)),
                   mock.patch.object(hev, "resolve_device", return_value={"path":"fake", "name":"test"}),
                   mock.patch.object(hev, "get_bits", return_value=set()),
@@ -512,6 +693,14 @@ class RuntimeSafetyTests(unittest.TestCase):
         self.assertAlmostEqual(waits[1][2], 0.31)
         self.assertEqual(waits[3][2], 1)
         self.assertIsNone(waits[4][2])
+
+    def test_charger_sound_fires_only_when_power_transitions_to_connected(self):
+        for initial, later, calls in ((False, True, 1), (True, True, 0), (None, True, 0)):
+            with (self.subTest(initial=initial),
+                  mock.patch.object(hev, "read_external_power", side_effect=[initial, later])):
+                runner, _, _ = self.exercise_runtime([(6.1, 0, [], b"", [], None)],
+                                                     charge_sound=True)
+            self.assertEqual(runner.submit_charge.call_count, calls)
 
     def test_signal_quit_precedes_simultaneous_input(self):
         data = self.events(hev.KEY_POWER, [(2,1),(2.06,0),(2.2,1),(2.26,0)])

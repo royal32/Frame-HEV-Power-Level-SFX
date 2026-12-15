@@ -7,15 +7,16 @@ in the original Half-Life HEV suit voice.
 - **Double press:** puts the Frame to sleep.
 - **Hold:** opens Steam's normal power menu.
 - **Automatic announcements:** speaks 20%, 10%, and 5% as the battery drains.
+- **Plug in:** plays the HEV charging-station hum, fading out over five seconds.
 
 These are the defaults. You can change which gesture does what during
 installation; see [Choose different power gestures](#choose-different-power-gestures).
 
-> **Fork:** this repository combines customizable power gestures with automatic
-> battery-threshold announcements, a Desktop Mode control panel, and update
-> checks. The FrameDrop button below installs the upstream release, which does
-> not include these extras; build fork packages from this repository for the
-> complete feature set.
+> **Fork:** this repository combines customizable power gestures, automatic
+> battery-threshold announcements, a plug-in charging-station sound, a Desktop
+> Mode control panel, and update checks. The FrameDrop button below installs the
+> upstream release, which does not include these extras; build fork packages
+> from this repository for the complete feature set.
 
 Runs in the background and starts with your Steam session. No root access,
 additional packages, or SteamOS filesystem unlock needed.
@@ -209,6 +210,9 @@ Edit `~/.config/frame-hev/environment`, then run
 | `FRAME_HEV_THRESHOLDS` | `20,10,5` | Levels announced automatically while discharging, or `off` |
 | `FRAME_HEV_THRESHOLD_POLL` | `120` | Seconds between battery checks for those announcements |
 | `FRAME_HEV_BATTERY_SOURCE` | `kernel` | `kernel` (OS gauge), `steamvr` (Steam's display), `auto`, or `lowest` |
+| `FRAME_HEV_CHARGE_SOUND` | `on` | Play the charging-station hum when external power connects; `off` disables it |
+| `FRAME_HEV_CHARGE_LOOP_MS` | `5000` | Total charger sound length in milliseconds; the source loops as needed |
+| `FRAME_HEV_CHARGE_FADE_MS` | `5000` | Fade-out length in milliseconds; `0` disables the fade |
 | `FRAME_HEV_UPDATE_REPO` | `SolacianAllie/Frame-HEV-Power-Level-SFX` | GitHub repository checked for updates |
 
 Aux mode also allows the button's normal action to occur. Power mode is the
@@ -260,6 +264,27 @@ For a diagnosis, set `FRAME_HEV_DEBUG=1` in the settings and restart. Every
 poll is then logged with its reading, gauge, charging state, and armed levels;
 remove the line when you are done.
 
+## Charging sound
+
+Connecting the charger plays the original Half-Life charging-station hum
+(`sound/items/suitcharge1.wav`). The file is short, so it is looped to
+`FRAME_HEV_CHARGE_LOOP_MS` and its tail fades over
+`FRAME_HEV_CHARGE_FADE_MS`. Both default to five seconds: a five-second fading
+hum. Set the loop longer for a full-volume section before the fade, or set the
+fade to `0` to keep the full volume through the end. A fade longer than the loop
+simply fades from the first sample.
+
+The sound is triggered by a line/USB supply reporting `online=1`, not by the
+battery's `Charging` status. That matters at 100% (`Full`), when the battery is
+no longer charging but the charger is still connected. UPower property changes
+wake the service immediately; a five-second sysfs check covers systems where
+the signal is missing. Starting the service while already plugged in is silent.
+
+Set `FRAME_HEV_CHARGE_SOUND=off` to disable the effect entirely. Charger audio
+uses the same `FRAME_HEV_VOLUME` gain as announcements and plays on a separate
+worker, so it never blocks a power-button announcement. Apply changes with
+`~/.local/bin/frame-hev restart`.
+
 ## Updates
 
 The panel's **Check for updates** button, or `~/.local/bin/frame-hev update
@@ -278,12 +303,13 @@ than a compromised account.
 ## Audio
 
 The source repository and release downloads contain **no Half-Life audio**.
-The installer fetches the original WAV clips from [hl1sfx.com](https://hl1sfx.com/)
-and verifies their recorded SHA-256 hashes and WAV format. Audio remains Valve's
-property and is not covered by the code's license.
+The installer fetches the original voice clips and charging-station loop from
+[hl1sfx.com](https://hl1sfx.com/) and verifies their recorded SHA-256 hashes and
+WAV format. Audio remains Valve's property and is not covered by the code's
+license.
 
 To use loose audio files from your own Half-Life installation, point to its
-`valve`, `sound`, or `fvox` directory **on the Frame**:
+`valve`, `sound`, `fvox`, or `items` directory **on the Frame**:
 
 ```sh
 bash install.sh --source-dir /path/on/frame/to/Half-Life/valve
@@ -327,6 +353,11 @@ downloads and uses verified files already on the Frame. See
   failure. Keep the native power-button service installed and enabled.
 - **No sound:** check headset volume, run `~/.local/bin/frame-hev announce`, then
   `~/.local/bin/frame-hev doctor` and `~/.local/bin/frame-hev logs`.
+- **No charger sound:** confirm `FRAME_HEV_CHARGE_SOUND=on` and run
+  `~/.local/bin/frame-hev doctor`; it reports the charger clip and settings.
+  The effect fires on a plug transition, so it stays silent when the service
+  starts while power is already connected. Set `FRAME_HEV_DEBUG=1` to log plug
+  polling.
 - **Download or checksum error:** retry. A failed download does not replace a
   working installation. If the source remains unavailable, use a local game
   copy as described above.

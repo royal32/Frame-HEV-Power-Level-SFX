@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import array
 import ctypes
 import fcntl
 import hashlib
@@ -33,6 +34,10 @@ ACTIONS = ("announce", "sleep", "power-menu", "none")
 DEFAULT_BINDINGS = {"single": "announce", "double": "sleep", "long": "power-menu"}
 STEAM_ACTIONS = {"sleep": "short", "power-menu": "long"}
 DEFAULT_ASSETS = Path(__file__).resolve().parent / "assets" / "fvox"
+DEFAULT_CHARGE_SOUND = "on"
+DEFAULT_CHARGE_LOOP_MS = 5000
+DEFAULT_CHARGE_FADE_MS = 5000
+CHARGE_POLL_SECONDS = 5.0
 DEFAULT_THRESHOLDS = "20,10,5"
 DEFAULT_THRESHOLD_POLL = 120.0
 # Which gauge every announcement follows. The kernel/UPower percentage is the
@@ -147,6 +152,44 @@ def parse_thresholds(text):
     return tuple(sorted(set(levels), reverse=True))
 
 
+def parse_charge_sound(value=None):
+    """Return whether plug-in charger audio is enabled."""
+    if isinstance(value, bool):
+        return value
+    text = (value if value is not None else
+            os.environ.get("FRAME_HEV_CHARGE_SOUND", DEFAULT_CHARGE_SOUND)).strip().lower()
+    if text in ("on", "1", "true", "yes"):
+        return True
+    if text in ("off", "0", "false", "no", "none", "disabled"):
+        return False
+    raise ValueError("FRAME_HEV_CHARGE_SOUND must be on or off")
+
+
+def charge_sound_argument(value):
+    """argparse type for the same aliases accepted in the environment file."""
+    try:
+        return parse_charge_sound(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
+def parse_duration_ms(value, name, default, minimum):
+    """Validate a millisecond setting and return a whole number of milliseconds."""
+    text = default if value is None else value
+    try:
+        milliseconds = float(text)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a number of milliseconds") from None
+    if not math.isfinite(milliseconds) or not minimum <= milliseconds <= 600_000:
+        raise ValueError(f"{name} must be between {minimum} and 600000 milliseconds")
+    return int(round(milliseconds))
+
+
+def charge_asset(assets):
+    """Locate the charger loop beside the installed or source fvox directory."""
+    return Path(assets).parent / "items" / "suitcharge1.wav"
+
+
 def parse_settings(text):
     """Read a KEY=value environment file into a dict, ignoring comments."""
     values = {}
@@ -200,6 +243,14 @@ def settings_problem(text):
         source = values.get("FRAME_HEV_BATTERY_SOURCE")
         if source is not None and source not in ("kernel", "steamvr", "auto", "lowest"):
             return "FRAME_HEV_BATTERY_SOURCE must be kernel, steamvr, auto, or lowest."
+        if "FRAME_HEV_CHARGE_SOUND" in values:
+            parse_charge_sound(values["FRAME_HEV_CHARGE_SOUND"])
+        if "FRAME_HEV_CHARGE_LOOP_MS" in values:
+            parse_duration_ms(values["FRAME_HEV_CHARGE_LOOP_MS"], "FRAME_HEV_CHARGE_LOOP_MS",
+                              DEFAULT_CHARGE_LOOP_MS, 100)
+        if "FRAME_HEV_CHARGE_FADE_MS" in values:
+            parse_duration_ms(values["FRAME_HEV_CHARGE_FADE_MS"], "FRAME_HEV_CHARGE_FADE_MS",
+                              DEFAULT_CHARGE_FADE_MS, 0)
     except ValueError as error:
         message = str(error)
         return message[:1].upper() + message[1:] + "."
@@ -390,6 +441,58 @@ def read_charging(root=None):
     return None
 
 
+def read_external_power(root=None):
+    """Return whether a line/USB supply is online, or None when unreadable.
+
+    Battery ``status=Charging`` becomes false at 100% and when a charge limit
+    pauses charging. The ``online`` flag describes the connection itself, so it
+    also catches a charger plugged into a full headset.
+    """
+    root = Path("/sys/class/power_supply") if root is None else Path(root)
+    try:
+        paths = sorted(root.iterdir())
+    except OSError:
+        return None
+    saw_online = readable = False
+    for path in paths:
+        try:
+            if (path / "type").read_text().strip() == "Battery":
+                continue
+            online = path / "online"
+            if not online.is_file():
+                continue
+            saw_online = True
+            value = int(online.read_text().strip())
+            readable = True
+            if value == 1:
+                return True
+        except (OSError, ValueError):
+            continue
+    # Some kernels omit ``online`` on the charger; battery status is a weaker
+    # fallback, but it keeps the feature useful on those devices. A positive
+    # Charging status wins over an unrelated offline supply in a multi-supply
+    # system.
+    charging = read_charging(root)
+    if charging is True:
+        return True
+    if saw_online and readable:
+        return False
+    return charging
+
+
+def apply_external_power(previous, current, submit):
+    """Update plug state and submit only on a false-to-true transition.
+
+    A missing reading leaves the previous state alone. Starting while already
+    plugged in is silent because ``previous`` is initialized from sysfs.
+    """
+    if current is None:
+        return previous
+    if current is True and previous is False:
+        submit()
+    return current
+
+
 class ThresholdWatcher:
     """Decide when a battery level deserves an announcement, without repeats.
 
@@ -486,6 +589,79 @@ def compose_wave(assets, percent, cache=None):
     return output
 
 
+def compose_charge_sound(source, loop_ms=DEFAULT_CHARGE_LOOP_MS,
+                         fade_ms=DEFAULT_CHARGE_FADE_MS, cache=None):
+    """Loop a WAV to the requested length and fade its tail to silence.
+
+    The output is generated once per source/settings combination. A zero fade
+    leaves the looped audio untouched. If the fade is longer than the loop, the
+    whole sound fades from its first sample.
+    """
+    source = Path(source)
+    fmt, frames = read_pcm(source)
+    channels, width, rate = fmt
+    if width not in (1, 2):
+        raise ValueError(f"{source}: charger sound must use 8-bit or 16-bit PCM")
+    if not frames:
+        raise ValueError(f"{source}: charger sound is empty")
+    target_frames = max(1, int(round(rate * loop_ms / 1000)))
+    frame_bytes = channels * width
+    target_bytes = target_frames * frame_bytes
+    looped = (frames * (target_bytes // len(frames) + 1))[:target_bytes]
+    fade_frames = min(target_frames, max(0, int(round(rate * fade_ms / 1000))))
+    fade_start = target_frames - fade_frames
+    if not fade_frames:
+        output = looped
+    elif width == 1:
+        output = bytearray(looped)
+        divisor = max(1, fade_frames - 1)
+        for frame in range(fade_start, target_frames):
+            gain = (0.0 if fade_frames == 1 else
+                    0.5 * (1 + math.cos(math.pi * (frame - fade_start) / divisor)))
+            base = frame * channels
+            for channel in range(channels):
+                sample = output[base + channel]
+                output[base + channel] = max(0, min(255, int(round(128 + (sample - 128) * gain))))
+    else:
+        samples = array.array("h")
+        samples.frombytes(looped)
+        if sys.byteorder != "little":
+            samples.byteswap()
+        divisor = max(1, fade_frames - 1)
+        for frame in range(fade_start, target_frames):
+            gain = (0.0 if fade_frames == 1 else
+                    0.5 * (1 + math.cos(math.pi * (frame - fade_start) / divisor)))
+            base = frame * channels
+            for channel in range(channels):
+                index = base + channel
+                samples[index] = int(round(samples[index] * gain))
+        if sys.byteorder != "little":
+            samples.byteswap()
+        output = samples.tobytes()
+
+    digest = hashlib.sha256()
+    digest.update(source.read_bytes())
+    digest.update(repr((fmt, loop_ms, fade_ms)).encode())
+    cache = Path(cache) if cache else Path.home() / ".cache/frame-hev"
+    cache.mkdir(parents=True, exist_ok=True)
+    destination = cache / f"charge-{digest.hexdigest()[:24]}.wav"
+    if destination.exists():
+        return destination
+    fd, temporary = tempfile.mkstemp(prefix=".charge-", suffix=".wav", dir=cache)
+    os.close(fd)
+    try:
+        with wave.open(temporary, "wb") as target:
+            target.setnchannels(channels)
+            target.setsampwidth(width)
+            target.setframerate(rate)
+            target.writeframes(bytes(output))
+        os.replace(temporary, destination)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    return destination
+
+
 def ioctl_code(direction, number, size):
     return (direction << 30) | (size << 16) | (ord("E") << 8) | number
 
@@ -576,17 +752,25 @@ class SleepMonitor:
     """Subscribe to logind without another process, polling, or Python packages.
 
     The stable libsystemd sd-bus API supplies an fd and its own event deadline.
-    All bus access and callbacks stay on the input thread.
+    All bus access and callbacks stay on the input thread. When charger audio is
+    enabled, the same bus also watches UPower properties so a plug event wakes
+    the loop immediately; a slow sysfs fallback still covers missing signals.
     """
     MATCH = (b"type='signal',sender='org.freedesktop.login1',"
              b"path='/org/freedesktop/login1',interface='org.freedesktop.login1.Manager',"
              b"member='PrepareForSleep'")
+    POWER_MATCH = (b"type='signal',sender='org.freedesktop.UPower',"
+                   b"interface='org.freedesktop.DBus.Properties',"
+                   b"member='PropertiesChanged'")
     CALLBACK = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
 
-    def __init__(self):
+    def __init__(self, watch_power=False):
         self.bus = ctypes.c_void_p()
         self.slot = ctypes.c_void_p()
+        self.power_slot = ctypes.c_void_p()
         self.transitions = []
+        self.power_changed = False
+        self.power_watching = False
         self.error = None
         self.library = ctypes.CDLL("libsystemd.so.0")
         signatures = {
@@ -605,13 +789,28 @@ class SleepMonitor:
         for name, (arguments, result) in signatures.items():
             function = getattr(self.library, name)
             function.argtypes, function.restype = arguments, result
-        # Keep the ctypes callback alive for as long as the registered slot.
+        # Keep the ctypes callbacks alive for as long as the registered slots.
         self.callback = self.CALLBACK(self.signal)
+        self.power_callback = self.CALLBACK(self.power_signal)
         try:
             self.check(self.library.sd_bus_open_system(ctypes.byref(self.bus)))
             self.check(self.library.sd_bus_set_method_call_timeout(self.bus, 2_000_000))
             self.check(self.library.sd_bus_add_match(self.bus, ctypes.byref(self.slot),
                                                      self.MATCH, self.callback, None))
+            if watch_power:
+                result = self.library.sd_bus_add_match(self.bus, ctypes.byref(self.power_slot),
+                                                       self.POWER_MATCH, self.power_callback, None)
+                if result < 0:
+                    # The five-second sysfs fallback still makes charger audio
+                    # work; do not take the power button down for an optional
+                    # UPower subscription.
+                    LOG.warning("UPower plug watch unavailable: %s; using sysfs polling",
+                                os.strerror(-result))
+                    if self.power_slot.value:
+                        self.library.sd_bus_slot_unref(self.power_slot)
+                        self.power_slot = ctypes.c_void_p()
+                else:
+                    self.power_watching = True
         except BaseException:
             self.close()
             raise
@@ -634,6 +833,16 @@ class SleepMonitor:
             self.error = error
         return 0
 
+    def power_signal(self, _message, _userdata, _error):
+        # Any UPower property change may mean line power appeared/disappeared.
+        # The input loop re-reads sysfs rather than parsing the signal payload.
+        self.power_changed = True
+        return 0
+
+    def take_power_changed(self):
+        changed, self.power_changed = self.power_changed, False
+        return changed
+
     def process(self):
         while self.check(self.library.sd_bus_process(self.bus, None)):
             pass
@@ -653,6 +862,9 @@ class SleepMonitor:
         if self.slot.value:
             self.library.sd_bus_slot_unref(self.slot)
             self.slot = ctypes.c_void_p()
+        if self.power_slot.value:
+            self.library.sd_bus_slot_unref(self.power_slot)
+            self.power_slot = ctypes.c_void_p()
         if self.bus.value:
             self.library.sd_bus_close_unref(self.bus)
             self.bus = ctypes.c_void_p()
@@ -671,12 +883,15 @@ class ActionRunner:
             self.bindings.update(bindings)
         self.audio = queue.Queue(maxsize=1)
         self.steam = queue.Queue(maxsize=8)
+        self.charge = queue.Queue(maxsize=1)
         self.errors = queue.Queue()
         self.stop = threading.Event()
         self.processes = set()
         self.lock = threading.Lock()
         self.threads = [threading.Thread(target=self.work, args=(q,), daemon=True)
                         for q in (self.audio, self.steam)]
+        if getattr(args, "charge_sound", False) and not getattr(args, "dry_run", False):
+            self.threads.append(threading.Thread(target=self.charge_work, daemon=True))
         for thread in self.threads:
             thread.start()
 
@@ -705,6 +920,18 @@ class ActionRunner:
                 LOG.warning("audio queue full; announcement skipped")
             else:
                 raise RuntimeError("Steam action queue full; releasing power device")
+
+    def submit_charge(self):
+        """Queue the plug-in charger effect without blocking input handling."""
+        if not getattr(self.args, "charge_sound", False):
+            return
+        if getattr(self.args, "dry_run", False):
+            LOG.info("charger: external power connected; sound skipped (dry run)")
+            return
+        try:
+            self.charge.put_nowait(suspend_offset())
+        except queue.Full:
+            LOG.info("charger: sound already queued or playing")
 
     def execute(self, command, timeout, marker):
         with self.lock:
@@ -765,13 +992,38 @@ class ActionRunner:
             finally:
                 tasks.task_done()
 
+    def charge_work(self):
+        while not self.stop.is_set():
+            marker = self.charge.get()
+            if marker is None:
+                self.charge.task_done()
+                return
+            try:
+                if stale_action(marker):
+                    LOG.info("charger sound skipped: queued before resume")
+                    continue
+                source = getattr(self.args, "charge_file",
+                                 charge_asset(getattr(self.args, "assets", DEFAULT_ASSETS)))
+                path = compose_charge_sound(
+                    source,
+                    getattr(self.args, "charge_loop_ms", DEFAULT_CHARGE_LOOP_MS),
+                    getattr(self.args, "charge_fade_ms", DEFAULT_CHARGE_FADE_MS))
+                self.execute(["pw-play", f"--volume={getattr(self.args, 'volume', 0.65)}",
+                              str(path)], 30, marker)
+            except Exception as error:
+                # Charger audio is decorative; never take the power button down
+                # just because a WAV or playback command is unavailable.
+                LOG.warning("charger sound failed: %s", error)
+            finally:
+                self.charge.task_done()
+
     def close(self):
         self.stop.set()
         with self.lock:
             for process in self.processes:
                 if process.poll() is None:
                     process.terminate()
-        for tasks in (self.audio, self.steam):
+        for tasks in (self.audio, self.steam, self.charge):
             try:
                 tasks.put_nowait(None)
             except queue.Full:
@@ -857,6 +1109,16 @@ def run(args):
             if not shutil.which("pw-play") or not Path(args.steam).is_file():
                 raise RuntimeError("pw-play and the Steam executable are required")
             preparing_for_sleep()  # Verify logind before taking ownership of power.
+        charge_enabled = bool(getattr(args, "charge_sound", False))
+        if charge_enabled:
+            args.charge_file = charge_asset(args.assets)
+            if not args.dry_run:
+                try:
+                    read_pcm(args.charge_file)
+                except (OSError, ValueError, wave.Error) as error:
+                    LOG.warning("charger sound unavailable (%s); continuing without it", error)
+                    charge_enabled = False
+        args.charge_sound = charge_enabled
         key = KEY_POWER if args.button == "power" else KEY_AUX
         fd = wake_r = wake_w = None
         runner = monitor = thresholds = None
@@ -877,7 +1139,7 @@ def run(args):
             wake_r, wake_w = os.pipe()  # Python creates non-inheritable descriptors.
             os.set_blocking(wake_r, False)
             os.set_blocking(wake_w, False)
-            monitor = SleepMonitor()  # Confirm subscription before grabbing power.
+            monitor = SleepMonitor(watch_power=charge_enabled)  # Confirm subscription before grabbing power.
             fd = os.open(device["path"], os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
             if key in get_bits(fd, 0x18):
                 raise RuntimeError("button is held; release it before starting")
@@ -901,6 +1163,13 @@ def run(args):
             offset = time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
             guard_until, dropping, buffer = 0.0, False, b""
             sleeping = False
+            plugged = read_external_power() if charge_enabled else None
+            next_charge_poll = time.monotonic() + CHARGE_POLL_SECONDS if charge_enabled else None
+
+            def check_charge():
+                nonlocal plugged, next_charge_poll
+                plugged = apply_external_power(plugged, read_external_power(), runner.submit_charge)
+                next_charge_poll = time.monotonic() + CHARGE_POLL_SECONDS
 
             def update_resume():
                 nonlocal offset, guard_until, buffer, sleeping
@@ -921,17 +1190,25 @@ def run(args):
                     buffer = b""
                     LOG.info("resume: gesture reset; discarding wake presses")
                 offset = new_offset
+                if charge_enabled and monitor.take_power_changed():
+                    check_charge()
                 return now
 
-            LOG.info("Ready device=%s name=%s button=%s thresholds=%s", device["path"], device["name"],
-                     args.button, ",".join(map(str, args.thresholds)) or "off")
+            LOG.info("Ready device=%s name=%s button=%s thresholds=%s charge=%s", device["path"],
+                     device["name"], args.button, ",".join(map(str, args.thresholds)) or "off",
+                     "on" if charge_enabled else "off")
             notify_ready()
             while not quit_event.is_set():
                 now = update_resume()
+                if charge_enabled and now >= next_charge_poll:
+                    check_charge()
+                    now = time.monotonic()
                 if not runner.errors.empty():
                     raise RuntimeError(f"power dispatch failed: {runner.errors.get()}")
                 bus_fd, bus_events, bus_deadline = monitor.wait_state()
-                deadlines = [d for d in (controller.deadline(), bus_deadline) if d is not None]
+                deadlines = [d for d in (controller.deadline(), bus_deadline,
+                                         next_charge_poll if charge_enabled else None)
+                             if d is not None]
                 timeout = max(0.0, min(deadlines) - now) if deadlines else None
                 readers = [fd, wake_r] + ([bus_fd] if bus_events & select.POLLIN else [])
                 writers = [bus_fd] if bus_events & select.POLLOUT else []
@@ -1020,10 +1297,30 @@ def doctor(args):
     except ValueError as error:
         report["thresholds"] = {"error": str(error)}
     try:
+        enabled = parse_charge_sound(os.environ.get("FRAME_HEV_CHARGE_SOUND", DEFAULT_CHARGE_SOUND))
+        source = charge_asset(args.assets)
+        charge = {
+            "enabled": enabled,
+            "path": str(source),
+            "loop_ms": parse_duration_ms(os.environ.get("FRAME_HEV_CHARGE_LOOP_MS"),
+                                         "FRAME_HEV_CHARGE_LOOP_MS",
+                                         DEFAULT_CHARGE_LOOP_MS, 100),
+            "fade_ms": parse_duration_ms(os.environ.get("FRAME_HEV_CHARGE_FADE_MS"),
+                                         "FRAME_HEV_CHARGE_FADE_MS",
+                                         DEFAULT_CHARGE_FADE_MS, 0),
+        }
+        if enabled:
+            fmt, _ = read_pcm(source)
+            charge["channels"], charge["sample_width"], charge["sample_rate"] = fmt
+        report["charge_sound"] = charge
+    except (OSError, ValueError, wave.Error) as error:
+        report["charge_sound"] = {"error": str(error)}
+    try:
         report["preparing_for_sleep"] = preparing_for_sleep()
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         report["logind"] = {"error": str(error)}
-    report["ok"] = (not any("error" in report[key] for key in ("battery", "assets", "power_device", "thresholds"))
+    report["ok"] = (not any("error" in report[key] for key in
+                             ("battery", "assets", "power_device", "thresholds", "charge_sound"))
                     and "logind" not in report and bool(report["commands"]["pw-play"])
                     and report["commands"]["steam_exists"])
     print(json.dumps(report, indent=2))
@@ -1057,6 +1354,15 @@ def parser():
             child.add_argument("--long-hold-ms", type=float, default=float(os.environ.get("FRAME_HEV_LONG_HOLD_MS", "1000")))
             child.add_argument("--debounce-ms", type=float, default=25)
             child.add_argument("--resume-guard-ms", type=float, default=1000)
+            child.add_argument("--charge-sound", type=charge_sound_argument,
+                               default=os.environ.get("FRAME_HEV_CHARGE_SOUND", DEFAULT_CHARGE_SOUND),
+                               help="play the HEV charging-station loop when external power connects; on or off")
+            child.add_argument("--charge-loop-ms", type=float,
+                               default=os.environ.get("FRAME_HEV_CHARGE_LOOP_MS", DEFAULT_CHARGE_LOOP_MS),
+                               help="total charger sound length in milliseconds")
+            child.add_argument("--charge-fade-ms", type=float,
+                               default=os.environ.get("FRAME_HEV_CHARGE_FADE_MS", DEFAULT_CHARGE_FADE_MS),
+                               help="charger sound fade-out length in milliseconds; 0 disables the fade")
             child.add_argument("--thresholds", default=os.environ.get("FRAME_HEV_THRESHOLDS", DEFAULT_THRESHOLDS),
                                help="comma-separated percentages to announce automatically; 'off' disables")
             child.add_argument("--threshold-poll", type=float,
@@ -1087,6 +1393,11 @@ def main(argv=None):
         if not 0 < args.debounce_ms < args.double_tap_ms < args.long_hold_ms or args.resume_guard_ms < 0:
             arg_parser.error("timings require 0 < debounce < double-tap < long-hold and nonnegative resume guard")
         try:
+            args.charge_sound = parse_charge_sound(args.charge_sound)
+            args.charge_loop_ms = parse_duration_ms(args.charge_loop_ms, "FRAME_HEV_CHARGE_LOOP_MS",
+                                                    DEFAULT_CHARGE_LOOP_MS, 100)
+            args.charge_fade_ms = parse_duration_ms(args.charge_fade_ms, "FRAME_HEV_CHARGE_FADE_MS",
+                                                    DEFAULT_CHARGE_FADE_MS, 0)
             args.thresholds = parse_thresholds(args.thresholds)
         except ValueError as error:
             arg_parser.error(str(error))

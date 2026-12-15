@@ -314,3 +314,30 @@ Validated on the Deck and the Frame on December 15, 2026.
   and icon. The FrameDrop manifest points at this fork's releases by default.
 - Not yet checked: a live Frame install or update of the combined branch,
   physical power-button presses with custom bindings, and a published release.
+
+## Configurable charging-station sound
+
+Validated on the Deck and Frame on December 15, 2026.
+
+- All 146 Python tests pass on both hosts. New coverage includes line-power
+  `online` detection at 100% (`Full`), battery-status fallback, false-to-true
+  plug transitions without a startup sound, coalesced UPower changes, a failed
+  UPower subscription falling back to polling, loop/fade generation for 8-bit
+  and 16-bit PCM, fade disable, generated-file caching, bounded effect
+  submission, dry-run behavior, and the dedicated playback worker.
+- The real `items/suitcharge1.wav` asset was downloaded and verified against
+  the manifest: 22,974 bytes, 22,731 frames, unsigned 8-bit mono 11025 Hz,
+  SHA-256 `90e3f34e5ac1bf0fbff37eed4ada54aaa7f694bbe97af7e2951369b876ca3d0f`.
+  The default 5000 ms loop and 5000 ms fade generated a 55,125-frame WAV whose
+  final sample was the 8-bit silence value; a 0 ms fade produced an unmodified
+  loop.
+- Plug detection reads line-power `online`, not battery `status=Charging`, so
+  a charger connected at 100% still triggers. UPower
+  `PropertiesChanged` wakes the input loop; a five-second sysfs check is the
+  fallback. Starting the service while already connected does not play the
+  effect.
+- `python3 -m py_compile`, `git diff --check`, and `bash -n install.sh` pass.
+  The live Frame service and its settings were not changed, and no package was
+  published.
+- Not yet checked: a physical unplug/replug on the Frame with the merged
+  runtime deployed, and hearing the effect through the headset.
