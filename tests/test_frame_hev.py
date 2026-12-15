@@ -522,11 +522,17 @@ class ChargerTests(unittest.TestCase):
             (battery / "capacity").write_text("100\n")
             self.assertIs(hev.battery_full(root), True)
         self.assertIsNone(hev.battery_full(Path("/nonexistent/power_supply")))
-        self.assertEqual(hev.full_charge_transition(True, False, False), (True, False))
-        self.assertEqual(hev.full_charge_transition(True, True, True), (False, True))
-        self.assertEqual(hev.full_charge_transition(True, True, False), (False, False))
-        self.assertEqual(hev.full_charge_transition(False, None, True), (False, False))
-        self.assertEqual(hev.full_charge_transition(None, True, True), (True, False))
+        self.assertEqual(hev.full_charge_transition(True, False, "idle"), ("armed", False))
+        self.assertEqual(hev.full_charge_transition(True, False, "armed"), ("armed", False))
+        self.assertEqual(hev.full_charge_transition(True, True, "armed"), ("notified", True))
+        self.assertEqual(hev.full_charge_transition(True, False, "notified"), ("notified", False))
+        self.assertEqual(hev.full_charge_transition(True, True, "notified"), ("notified", False))
+        self.assertEqual(hev.full_charge_transition(False, None, "notified"), ("idle", False))
+        self.assertEqual(hev.full_charge_transition(None, True, "armed"), ("armed", False))
+        self.assertEqual(hev.full_charge_transition(True, None, "armed"), ("armed", False))
+        self.assertEqual(hev.full_charge_transition(True, True, "idle"), ("notified", False))
+        with self.assertRaises(ValueError):
+            hev.full_charge_transition(True, False, "unknown")
 
     def test_streamed_charge_sequence_uses_configured_loop_time(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -997,6 +1003,21 @@ class RuntimeSafetyTests(unittest.TestCase):
                     [(6.1, 0, [], b"", [], None)], charge_sound=True,
                     charge_full_sound=True)
             self.assertEqual(runner.submit_full.call_count, calls)
+
+    def test_full_sound_latches_across_gauge_fluctuations_until_disconnect(self):
+        steps = [(6.1, 0, [], b"", [], None), (11.2, 0, [], b"", [], None),
+                 (16.3, 0, [], b"", [], None), (21.4, 0, [], b"", [], None),
+                 (26.5, 0, [], b"", [], None), (31.6, 0, [], b"", [], None)]
+        with (mock.patch.object(hev, "read_external_power",
+                                side_effect=[True, True, True, True, False, True, True]),
+              mock.patch.object(hev, "battery_full",
+                                side_effect=[False, True, False, True, False, True])):
+            runner, _, _ = self.exercise_runtime(
+                steps, charge_sound=True, charge_unplug_sound=True,
+                charge_full_sound=True)
+        self.assertEqual(runner.submit_full.call_count, 2)
+        self.assertEqual(runner.submit_unplug.call_count, 1)
+        self.assertEqual(runner.submit_charge.call_count, 1)
 
     def test_signal_quit_precedes_simultaneous_input(self):
         data = self.events(hev.KEY_POWER, [(2,1),(2.06,0),(2.2,1),(2.26,0)])

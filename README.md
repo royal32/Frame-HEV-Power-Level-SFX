@@ -308,9 +308,10 @@ starting behind buffered silence.
 
 When a charge that began below 100% reaches full while connected, the HEV suit
 says “Power level is one hundred percent” using the original voice clips. That
-confirmation fires once, after the level has been observed below 100% during the
-connection, so plugging in an already-full headset stays quiet. Both events have
-individual switches, and `FRAME_HEV_CHARGE_SOUND=off` disables all charger audio.
+confirmation fires once per connection, after the level has been observed below
+100% during the connection, so 99/100 gauge fluctuations cannot repeat it and
+plugging in an already-full headset stays quiet. Both events have individual
+switches, and `FRAME_HEV_CHARGE_SOUND=off` disables all charger audio.
 
 Charger audio uses the same `FRAME_HEV_VOLUME` gain as announcements. The
 plug/off stream has its own worker and the full-charge phrase uses a separate

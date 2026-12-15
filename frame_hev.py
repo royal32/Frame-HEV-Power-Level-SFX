@@ -537,22 +537,30 @@ def battery_full(root=None):
     return percent >= 100
 
 
-def full_charge_transition(plugged, full, armed):
-    """Track a charge that starts below full and reaches 100% while connected.
+def full_charge_transition(plugged, full, state):
+    """Track one full-charge confirmation per connected charging session.
 
-    ``armed`` becomes true only after seeing a non-full battery while plugged
-    in, so starting the service or plugging in an already-full headset stays
-    quiet. Returns ``(armed, notify)``.
+    ``state`` is ``"idle"``, ``"armed"``, or ``"notified"``. A connected
+    session arms only if it is first seen below full (or at service startup
+    while already charging below full). Reaching 100% while armed notifies once
+    and latches in ``"notified"``; brief 99/100 gauge fluctuations cannot
+    re-arm it. Disconnecting resets to ``"idle"``. A session first seen at 100%
+    is latched silently as already complete, so starting the service or
+    plugging in an already-full headset stays quiet. Returns ``(state, notify)``.
     """
     if plugged is False:
-        return False, False
+        return "idle", False
     if plugged is not True or full is None:
-        return armed, False
-    if full is False:
-        return True, False
-    if armed:
-        return False, True
-    return armed, False
+        return state, False
+    if state == "notified":
+        return state, False
+    if state == "idle":
+        return ("armed", False) if full is False else ("notified", False)
+    if state != "armed":
+        raise ValueError(f"unknown full-charge state: {state!r}")
+    if full:
+        return "notified", True
+    return state, False
 
 
 class ThresholdWatcher:
@@ -1566,12 +1574,12 @@ def run(args):
             plugged = read_external_power() if charge_enabled else None
             if charge_enabled and args.charge_unplug_sound and plugged is True:
                 runner.submit_prime()
-            full_armed = (charge_enabled and args.charge_full_sound and plugged is True
-                          and battery_full() is False)
+            full_state = ("armed" if charge_enabled and args.charge_full_sound
+                          and plugged is True and battery_full() is False else "idle")
             next_charge_poll = time.monotonic() + CHARGE_POLL_SECONDS if charge_enabled else None
 
             def check_charge():
-                nonlocal plugged, full_armed, next_charge_poll
+                nonlocal plugged, full_state, next_charge_poll
                 current = read_external_power()
                 previous = plugged
                 if LOG.isEnabledFor(logging.DEBUG):
@@ -1582,7 +1590,7 @@ def run(args):
                     LOG.info("charger: external power %s", "connected" if plugged else "disconnected")
                 if charge_enabled and args.charge_full_sound:
                     full = battery_full() if plugged is True else None
-                    full_armed, notify = full_charge_transition(plugged, full, full_armed)
+                    full_state, notify = full_charge_transition(plugged, full, full_state)
                     if notify:
                         LOG.info("charger: battery reached full while connected")
                         runner.submit_full()

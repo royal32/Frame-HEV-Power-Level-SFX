@@ -325,10 +325,11 @@ Validated on the Deck and the Frame on December 15, 2026.
 
 Validated on the Deck and Frame on December 15, 2026.
 
-- All 162 Python tests pass on both hosts. New coverage includes line-power
+- All 163 Python tests pass on both hosts. New coverage includes line-power
   `online` detection at 100% (`Full`), battery-status fallback, false-to-true
   plug transitions without a startup sound, true-to-false unplug transitions,
-  full-charge arming after a below-100% reading, coalesced UPower changes, a
+  full-charge arming after a below-100% reading, latching across repeated
+  99/100 gauge fluctuations until disconnect, coalesced UPower changes, a
   failed UPower subscription falling back to polling, raw streamed generation
   for 8-bit and 16-bit PCM, mixing the charger start cue under a hum fade-in,
   delaying the hum until the cue is nearly finished, total-loop timing,
@@ -366,8 +367,10 @@ Validated on the Deck and Frame on December 15, 2026.
   much quieter than the hum. The charger loop and off cue must share a PCM
   format; startup and `doctor` both check that. The full-charge sound assembles
   the existing `power_level_is`, `onehundred`, and `percent` voice clips and
-  fires only after the connected battery has been observed below 100%, so an
-  already-full headset stays quiet at plug-in.
+  fires once per connected session, only after the battery has been observed
+  below 100%. An already-full headset stays quiet at plug-in, and repeated
+  99/100 gauge fluctuations cannot replay the phrase until the charger is
+  disconnected and reconnected.
 - Deployed with `bash install.sh --host frame`. The installer fetched the new
   charger-off clip (36 cached, 1 downloaded), the live settings were preserved
   (`350` ms double tap, `1500` ms hold, volume `0.65`, charger sound on with
