@@ -33,7 +33,7 @@ def choose_action(installed):
     else:
         result = dialog("--question", "--ok-label=Install", "--cancel-label=Cancel",
                         "--text=Install HEV battery announcements?\n\n"
-                        "Double-tap power to hear your battery level. Single press and hold keep their normal functions.\n\n"
+                        "Single press to hear your battery level. Double press sleeps, and hold opens the power menu.\n\n"
                         "Setup downloads the original voice clips and enables announcements at startup. Keep the Frame online.")
         if result.returncode == 0:
             return "install"
@@ -59,7 +59,7 @@ def run_action(action, *, source=ROOT, home=None, show_ui=True):
         progress_text = "Setting up HEV announcements.\nDownloading and checking audio may take a minute."
         success_text = ("HEV battery announcements are ready.\n\n"
                         "Your saved power gestures are active.\n"
-                        "The default is double-tap to hear your battery level.\n"
+                        "The default is single press to hear your battery level.\n"
                         "Setup is complete; you can close this app.\n\n"
                         "Open Frame HEV again to update or uninstall.")
     elif action == "uninstall":

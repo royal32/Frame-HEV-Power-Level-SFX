@@ -21,7 +21,7 @@ for your Frame password; no password is stored. -SourceDir is an audio directory
 on the Frame, not on this computer. -Offline disables audio downloading.
 
 Gesture actions are announce, sleep, power-menu, or none. Defaults are
-single=sleep, double=announce, long=power-menu. Explicit action flags update
+single=announce, double=sleep, long=power-menu. Explicit action flags update
 the saved settings; omitting them preserves existing bindings.
 
 Use Windows Terminal or a normal PowerShell window. PowerShell ISE cannot

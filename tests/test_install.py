@@ -251,16 +251,16 @@ class InstallTests(unittest.TestCase):
     def test_fresh_install_with_custom_actions_writes_effective_settings(self):
         with tempfile.TemporaryDirectory() as temp:
             home, host = Path(temp), FakeHost()
-            self.invoke(home, host, actions={"single": "announce", "double": "sleep"})
+            self.invoke(home, host, actions={"single": "sleep", "double": "announce"})
             app, unit, launcher, settings = self.paths(home)
             text = settings.read_text()
             self.assertIn("# Bind each gesture to announce, sleep, power-menu, or none.\n", text)
-            self.assertIn("FRAME_HEV_SINGLE_ACTION=announce\n", text)
-            self.assertIn("FRAME_HEV_DOUBLE_ACTION=sleep\n", text)
+            self.assertIn("FRAME_HEV_SINGLE_ACTION=sleep\n", text)
+            self.assertIn("FRAME_HEV_DOUBLE_ACTION=announce\n", text)
             self.assertIn("FRAME_HEV_LONG_ACTION=power-menu\n", text)
             self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
             self.assertEqual(installer.read_bindings(settings), {
-                "single": "announce", "double": "sleep", "long": "power-menu"})
+                "single": "sleep", "double": "announce", "long": "power-menu"})
             self.assertTrue(host.active)
             self.assertTrue(host.enabled)
             self.assert_clean_stage(home)

@@ -229,12 +229,13 @@ Validated on the development Deck and the Frame on December 15, 2026.
 - All 88 Python tests pass on both hosts. New coverage includes gesture-to-action
   mapping, custom action validation, environment-file merging, permission and
   comment preservation, and installer rollback after a failed startup.
-- `tools/smoke_input.py` passed on the Frame with the default bindings and the
-  renamed gesture logs: double tap announced, single tap selected sleep, and hold
-  selected the power menu. Actions were dry-run on a virtual device.
-- A second virtual-input run used
-  `--single-action announce --double-action sleep --long-action power-menu` and
-  recorded each custom gesture exactly once, with no physical power events.
+- `tools/smoke_input.py` passed on the Frame with the fork defaults: single tap
+  announced, double tap selected sleep, and hold selected the power menu. Actions
+  were dry-run on a virtual device.
+- A second virtual-input run used explicit
+  `--single-action sleep --double-action announce --long-action power-menu`
+  overrides and recorded the reversed mapping exactly once, with no physical
+  power events.
 - `bash -n install.sh`, `py_compile`, and `git diff --check` pass. Windows
   PowerShell argument forwarding was reviewed but not executed on Windows.
 - Not yet checked: a real Frame install/update with action flags, and physical

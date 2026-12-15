@@ -20,7 +20,7 @@ BINDING_KEYS = {
     "long": "FRAME_HEV_LONG_ACTION",
 }
 ACTIONS = ("announce", "sleep", "power-menu", "none")
-DEFAULT_BINDINGS = {"single": "sleep", "double": "announce", "long": "power-menu"}
+DEFAULT_BINDINGS = {"single": "announce", "double": "sleep", "long": "power-menu"}
 
 
 def command(args, *, check=True, capture=False):
@@ -260,9 +260,9 @@ def main():
     parser.add_argument("--offline", action="store_true", help="only use verified local audio")
     parser.add_argument("--source-dir", type=Path, help="import loose WAV files from an installed Half-Life game")
     parser.add_argument("--single-action", choices=ACTIONS, metavar="ACTION",
-                        help="one-press action (fresh install default: sleep)")
+                        help="one-press action (fresh install default: announce)")
     parser.add_argument("--double-action", choices=ACTIONS, metavar="ACTION",
-                        help="double-press action (fresh install default: announce)")
+                        help="double-press action (fresh install default: sleep)")
     parser.add_argument("--long-action", choices=ACTIONS, metavar="ACTION",
                         help="hold action (fresh install default: power-menu)")
     args = parser.parse_args()

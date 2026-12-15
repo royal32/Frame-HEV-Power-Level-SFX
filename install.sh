@@ -18,7 +18,7 @@ uploads the required files and installs them over one SSH connection.
   --long-action ACTION    Hold: announce, sleep, power-menu, or none
   --help            Show this help
 
-Defaults are single=sleep, double=announce, long=power-menu. Explicit action
+Defaults are single=announce, double=sleep, long=power-menu. Explicit action
 flags update the saved settings; omitting them preserves existing bindings.
 The Frame must be awake, connected to the same network, and accessible by SSH.
 SSH handles your password or existing key. No password is stored by this script.

@@ -457,16 +457,16 @@ class RuntimeSafetyTests(unittest.TestCase):
         args = SimpleNamespace(button="aux", dry_run=False)
         with mock.patch.object(hev.threading, "Thread"):
             runner = hev.ActionRunner(args)
-        runner.submit("single")
+        runner.submit("double")
         runner.submit("long")
         self.assertTrue(runner.steam.empty())
         self.assertTrue(runner.audio.empty())
         with mock.patch.object(hev, "suspend_offset", return_value=0):
-            runner.submit("double")
+            runner.submit("single")
             with self.assertLogs("frame-hev", level="WARNING"):
-                runner.submit("double")
+                runner.submit("single")
         self.assertEqual(runner.audio.qsize(), 1)
-        self.assertEqual(runner.audio.get_nowait(), ("double", "announce", 0))
+        self.assertEqual(runner.audio.get_nowait(), ("single", "announce", 0))
 
     def test_custom_bindings_map_single_announce_and_double_sleep(self):
         args = SimpleNamespace(button="power", dry_run=False)
@@ -551,10 +551,10 @@ class RuntimeSafetyTests(unittest.TestCase):
         self.assertEqual(str(runner.errors.get_nowait()), "Steam failed")
         runner.wake.assert_called_once()
 
-    def test_queued_power_before_suspend_is_ignored_and_fresh_power_dispatches(self):
+    def test_queued_sleep_before_suspend_is_ignored_and_fresh_power_dispatches(self):
         runner = self.runner()
         with mock.patch.object(hev, "suspend_offset", side_effect=[0, 10]):
-            runner.submit("single")
+            runner.submit("double")
             runner.submit("long")
         # The worker drains two actions after a ten-second suspend.
         with (mock.patch.object(runner.stop, "is_set", side_effect=[False, False, True]),

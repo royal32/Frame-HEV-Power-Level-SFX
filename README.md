@@ -1,10 +1,10 @@
 # Steam Frame HEV battery announcements
 
-Double-tap your Steam Frame's power button to hear **“Power level is … percent”**
+Press your Steam Frame's power button once to hear **“Power level is … percent”**
 in the original Half-Life HEV suit voice.
 
-- **Double tap while awake:** reads the exact battery percentage.
-- **Single press:** puts the Frame to sleep, with a short 350 ms delay.
+- **Single press while awake:** reads the exact battery percentage.
+- **Double press:** puts the Frame to sleep.
 - **Hold:** opens Steam's normal power menu.
 
 These are the defaults. You can change which gesture does what during
@@ -85,9 +85,9 @@ audio, and enables the background service. Your computer needs SSH and tar;
 Windows also needs scp (part of OpenSSH Client). Python is only required on the
 Frame, where SteamOS already provides it.
 
-When it says **installed**, use your configured double-press gesture
-(double-tap by default) on the awake headset. Installation does not automatically
-play a sound.
+When it says **installed**, use your configured announce gesture (single press
+by default) on the awake headset. Installation does not automatically play a
+sound.
 
 If `frame.local` cannot be found, try `frame` or the Frame's IP address:
 
@@ -105,18 +105,18 @@ without `sudo`.
 
 ### Choose different power gestures
 
-The defaults are **single press sleeps**, **double press announces**, and
+The defaults are **single press announces**, **double press sleeps**, and
 **hold opens the power menu**. You can bind each gesture to `announce`, `sleep`,
-`power-menu`, or `none` during installation. For example, this makes one press
-read the battery and a quick double press sleep:
+`power-menu`, or `none` during installation. For example, this restores the
+upstream single-sleep/double-announce mapping:
 
 ```sh
-bash install.sh --single-action announce --double-action sleep
+bash install.sh --single-action sleep --double-action announce
 ```
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 `
-  -SingleAction announce -DoubleAction sleep
+  -SingleAction sleep -DoubleAction announce
 ```
 
 The same flags work on later updates. Only the actions you pass are changed;
@@ -170,14 +170,15 @@ Edit `~/.config/frame-hev/environment`, then run
 | `FRAME_HEV_VOLUME` | `0.65` | Announcement volume from `0.0` to `1.0`, relative to headset volume |
 | `FRAME_HEV_DOUBLE_TAP_MS` | `350` | Maximum gap between the first release and second press |
 | `FRAME_HEV_LONG_HOLD_MS` | `1000` | Hold duration before the long-press gesture fires |
-| `FRAME_HEV_SINGLE_ACTION` | `sleep` | One-press action: `announce`, `sleep`, `power-menu`, or `none` |
-| `FRAME_HEV_DOUBLE_ACTION` | `announce` | Double-press action: `announce`, `sleep`, `power-menu`, or `none` |
+| `FRAME_HEV_SINGLE_ACTION` | `announce` | One-press action: `announce`, `sleep`, `power-menu`, or `none` |
+| `FRAME_HEV_DOUBLE_ACTION` | `sleep` | Double-press action: `announce`, `sleep`, `power-menu`, or `none` |
 | `FRAME_HEV_LONG_ACTION` | `power-menu` | Hold action: `announce`, `sleep`, `power-menu`, or `none` |
 | `FRAME_HEV_BUTTON` | `power` | Use `aux` for the button above power instead |
 
 Aux mode also allows the button's normal action to occur. Power mode is the
-tested default. After waking the Frame, wait one second before double-tapping;
-the wake press is ignored so it does not immediately put the headset to sleep.
+tested default. After waking the Frame, wait one second before using the power
+button gestures; the wake press is ignored so it does not immediately trigger
+an action.
 
 At 0%, the original “Armor compromised” clip plays, because the HEV vocabulary
 does not contain a recorded zero.
