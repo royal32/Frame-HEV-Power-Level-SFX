@@ -236,8 +236,9 @@ so a warning can never be late — that mode costs a SteamVR probe per check.
 
 ## Automatic battery announcements
 
-While the Frame is discharging, HEV speaks on its own as the battery passes
-each configured level — 20%, 10%, and 5% by default:
+While the Frame is discharging, HEV speaks on its own when a periodic check
+first sees the battery at or below each configured level — 20%, 10%, and 5% by
+default:
 
 - Each level is announced once per discharge. It re-arms only after the battery
   climbs two points above it, so a reading that drifts back and forth does not
@@ -253,6 +254,11 @@ each configured level — 20%, 10%, and 5% by default:
 - If a single check passes several levels — after a long sleep, for example —
   only the lowest crossed level is spoken, because that is the level you are
   actually at.
+- Checks are periodic, so a level fires on the first check below it, not
+  necessarily on the exact point. With the default 120-second poll, the 20%
+  level can first be seen at 18% and speak “18 percent”; the configured level
+  is the trigger, not the spoken number. A shorter
+  `FRAME_HEV_THRESHOLD_POLL` tightens the landing.
 
 Set `FRAME_HEV_THRESHOLDS` to choose the levels (`30,15,5`), or to `off` to
 disable automatic announcements. `FRAME_HEV_THRESHOLD_POLL` sets the number of

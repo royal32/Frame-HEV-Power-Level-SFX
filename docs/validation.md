@@ -296,6 +296,12 @@ With the interval at 120 s, the 50% level fired at 49% at 17:55:37 on November
 2, after arming at 53%. The poll landed one point below the level and still
 announced it.
 
+The 20% level first fired at 18% at 06:09:24 on December 15, 2026 with the
+default 120 s poll: `threshold=20 percent=18 source=kernel action=announce`
+announced `power_level_is eighteen percent`. This is expected for poll-based
+thresholds: the configured level is the trigger, while the spoken number is the
+current reading on the first check at or below it.
+
 ## Combined gesture bindings and fork features
 
 Validated on the Deck and the Frame on December 15, 2026.
