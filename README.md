@@ -281,24 +281,35 @@ ends.
 
 The hum is mixed and streamed at runtime rather than written to a prebaked WAV,
 so the configured loop length takes effect on the next restart without
-generating a full-length file. The sound is triggered by a line/USB supply
-reporting `online=1`, not by the battery's `Charging` status. That matters at
-100% (`Full`), when the battery is no longer charging but the charger is still
-connected. UPower property changes wake the service immediately; a five-second
-sysfs check covers systems where the signal is missing. Starting the service
-while already plugged in is silent.
+generating a full-length file. The stream is paced in real time, so only a small
+buffer is queued and unplugging does not have to wait for a pre-buffered hum to
+drain. The sound is triggered by a line/USB supply reporting `online=1`, not by
+the battery's `Charging` status. That matters at 100% (`Full`), when the battery
+is no longer charging but the charger is still connected. UPower property changes
+wake the service immediately; a five-second sysfs check covers systems where the
+signal is missing. Starting the service while already plugged in never plays the
+plug cue.
 
-Unplugging stops the hum immediately and plays the charger-off cue
-(`sound/items/suitchargeno1.wav`). When a charge that began below 100% reaches
-full while connected, the HEV suit says “Power level is one hundred percent”
-using the original voice clips. That confirmation fires once, after the level
-has been observed below 100% during the connection, so plugging in an
-already-full headset stays quiet. Both events have individual switches, and
-`FRAME_HEV_CHARGE_SOUND=off` disables all charger audio.
+Unplugging hands the already-open charger stream to the charger-off cue
+(`sound/items/suitchargeno1.wav`) instead of stopping one player and starting
+another, so the hum and cue meet without a silent gap. The original off clip has
+a very quiet opening, so it is level-boosted at playback to make the hand-off
+audible. When the off cue is enabled, a service that starts while already
+plugged in opens the same stream and leaves it idle until unplugged; the stream
+closes after the cue. Keeping it open without writing a silent buffer means the
+first unplug is immediate instead of paying a new player's connection latency or
+starting behind buffered silence.
 
-Charger audio uses the same `FRAME_HEV_VOLUME` gain as announcements and plays
-on separate workers, so it never blocks a power-button announcement. Apply
-changes with `~/.local/bin/frame-hev restart`.
+When a charge that began below 100% reaches full while connected, the HEV suit
+says “Power level is one hundred percent” using the original voice clips. That
+confirmation fires once, after the level has been observed below 100% during the
+connection, so plugging in an already-full headset stays quiet. Both events have
+individual switches, and `FRAME_HEV_CHARGE_SOUND=off` disables all charger audio.
+
+Charger audio uses the same `FRAME_HEV_VOLUME` gain as announcements. The
+plug/off stream has its own worker and the full-charge phrase uses a separate
+short-effect worker, so charger audio never blocks a power-button announcement.
+Apply changes with `~/.local/bin/frame-hev restart`.
 
 ## Updates
 

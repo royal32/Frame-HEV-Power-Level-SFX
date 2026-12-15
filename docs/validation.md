@@ -319,7 +319,7 @@ Validated on the Deck and the Frame on December 15, 2026.
 
 Validated on the Deck and Frame on December 15, 2026.
 
-- All 156 Python tests pass on both hosts. New coverage includes line-power
+- All 162 Python tests pass on both hosts. New coverage includes line-power
   `online` detection at 100% (`Full`), battery-status fallback, false-to-true
   plug transitions without a startup sound, true-to-false unplug transitions,
   full-charge arming after a below-100% reading, coalesced UPower changes, a
@@ -330,6 +330,9 @@ Validated on the Deck and Frame on December 15, 2026.
   fade disable, no generated charger files, bounded effect submission,
   cancellation when the charger disconnects, the full-charge phrase, the
   unplug cue, dry-run behavior, and the dedicated streaming/event workers.
+  The persistent-session additions cover idle priming, the same-stream off
+  cue with playback gain, real-time paced writes, unbuffered pipe cleanup,
+  rapid replug, and skipping a queued plug after power is lost again.
 - A clean fetch downloaded and verified all 37 clips, including the charger
   loop, start cue, and charger-off cue. The real `items/suitcharge1.wav` asset
   is 22,974 bytes, 22,731 frames, unsigned 8-bit mono 11025 Hz, SHA-256
@@ -349,17 +352,31 @@ Validated on the Deck and Frame on December 15, 2026.
 - A raw `pw-play --raw --format=u8 --rate=11025 --channels=1 --volume=0 -`
   run on the Frame consumed the full 68,654-byte generated stream and exited
   0. This verifies the streaming command and format before the audible replay.
-- The unplug cue stops the active hum before playing
-  `items/suitchargeno1.wav`. The full-charge sound assembles the existing
-  `power_level_is`, `onehundred`, and `percent` voice clips and fires only
-  after the connected battery has been observed below 100%, so an already-full
-  headset stays quiet at plug-in.
+- The unplug cue is written into the already-open charger stream instead of
+  stopping one player and starting another. While the off cue is enabled, a
+  service started while already plugged in opens the same stream and leaves it
+  idle, so the first unplug does not pay a new player's connection cost. The
+  cue is boosted 1.8x at playback because the original clip's first ~200 ms is
+  much quieter than the hum. The charger loop and off cue must share a PCM
+  format; startup and `doctor` both check that. The full-charge sound assembles
+  the existing `power_level_is`, `onehundred`, and `percent` voice clips and
+  fires only after the connected battery has been observed below 100%, so an
+  already-full headset stays quiet at plug-in.
 - Deployed with `bash install.sh --host frame`. The installer fetched the new
   charger-off clip (36 cached, 1 downloaded), the live settings were preserved
   (`350` ms double tap, `1500` ms hold, volume `0.65`, charger sound on with
   `5000` ms loop and fade), and `frame-hev doctor` reports `ok: true` with
   `"streamed": true`, unplug and full-charge audio enabled, and the 100% phrase
   `power_level_is onehundred percent`. The service restarted cleanly.
+- The persistent-stream build was deployed at 05:37 with the live `350` ms
+  double tap, `1500` ms hold, volume `0.65`, and charger settings preserved.
+  `frame-hev doctor` reports `ok: true`, `"streamed": true`, all three charger
+  paths enabled, and matching PCM. At volume 0 on the Frame audio stack, an
+  unplug from a primed idle stream completed in 0.624 s (the 0.598 s cue plus
+  about 26 ms), and an unplug one second into a hum completed in 0.786 s (the
+  cue plus about 0.19 s), with no playback warnings. A rapid unplug/replug
+  logged the off cue followed by a fresh plug session. The audible headset
+  check of this build is pending.
 - Plug detection reads line-power `online`, not battery `status=Charging`, so
   a charger connected at 100% still triggers. UPower
   `PropertiesChanged` wakes the input loop; a five-second sysfs check is the

@@ -40,7 +40,11 @@ DEFAULT_CHARGE_FULL_SOUND = "on"
 DEFAULT_CHARGE_LOOP_MS = 5000
 DEFAULT_CHARGE_FADE_MS = 5000
 CHARGE_FADE_IN_MS = 250
-CHARGE_CHUNK_FRAMES = 4096
+CHARGE_CHUNK_FRAMES = 512
+CHARGE_UNPLUG_GAIN = 1.8
+CHARGE_WRITE_LEAD = 0.03
+CHARGE_PIPE_BYTES = 4096
+CHARGE_START_DELAY = 0.30
 CHARGE_FORMATS = {1: "u8", 2: "s16"}
 CHARGE_POLL_SECONDS = 5.0
 DEFAULT_THRESHOLDS = "20,10,5"
@@ -605,6 +609,26 @@ def read_pcm(path):
         return fmt, frames
 
 
+def scale_pcm(frames, width, gain):
+    """Apply a gain to raw PCM while clamping instead of wrapping."""
+    if gain == 1.0:
+        return frames
+    if width == 1:
+        return bytes(max(0, min(255, 128 + int(round((sample - 128) * gain))))
+                     for sample in frames)
+    if width == 2:
+        samples = array.array("h")
+        samples.frombytes(frames)
+        if sys.byteorder != "little":
+            samples.byteswap()
+        for index, sample in enumerate(samples):
+            samples[index] = max(-32768, min(32767, int(round(sample * gain))))
+        if sys.byteorder != "little":
+            samples.byteswap()
+        return samples.tobytes()
+    raise ValueError(f"unsupported PCM sample width: {width}")
+
+
 def validate_assets(assets):
     names = sorted({name for n in range(101) for name in phrase(n)})
     common = None
@@ -988,7 +1012,10 @@ class ActionRunner:
         self.errors = queue.Queue()
         self.stop = threading.Event()
         self.charge_cancel = threading.Event()
+        self.charge_unplug = threading.Event()
+        self.charge_connected = False
         self.charge_process = None
+        self.charge_active = False
         self.processes = set()
         self.lock = threading.Lock()
         self.threads = [threading.Thread(target=self.work, args=(q,), daemon=True)
@@ -1036,18 +1063,37 @@ class ActionRunner:
             LOG.info("charger: external power connected; sound skipped (dry run)")
             return
         self.charge_cancel.clear()
+        with self.lock:
+            self.charge_connected = True
+            if not self.charge_active:
+                # A fresh plug starts clean. While a session is active, a
+                # previous unplug event must survive so its off cue still plays
+                # before this queued plug starts its own session.
+                self.charge_unplug.clear()
         try:
-            self.charge.put_nowait(suspend_offset())
+            self.charge.put_nowait(("plug", suspend_offset()))
         except queue.Full:
             LOG.info("charger: sound already queued or playing")
 
-    def stop_charge(self):
-        """Cancel a running hum and discard any plug event waiting behind it."""
-        self.charge_cancel.set()
+    def submit_prime(self):
+        """Open the charger stream while plugged so the off cue is immediate."""
+        if not getattr(self.args, "charge_sound", False):
+            return
+        if not getattr(self.args, "charge_unplug_sound", False):
+            return
+        if getattr(self.args, "dry_run", False):
+            return
+        self.charge_cancel.clear()
         with self.lock:
-            process = self.charge_process
-            if process is not None and process.poll() is None:
-                process.terminate()
+            self.charge_connected = True
+            self.charge_unplug.clear()
+        try:
+            self.charge.put_nowait(("prime", suspend_offset()))
+        except queue.Full:
+            LOG.info("charger: stream already queued or playing")
+
+    def discard_charge(self):
+        """Drop plug events that have not started yet."""
         while True:
             try:
                 self.charge.get_nowait()
@@ -1056,9 +1102,25 @@ class ActionRunner:
             else:
                 self.charge.task_done()
 
+    def stop_charge(self):
+        """Cancel a running hum and discard any plug event waiting behind it."""
+        self.charge_cancel.set()
+        with self.lock:
+            process = self.charge_process
+            if process is not None and process.poll() is None:
+                process.terminate()
+        self.discard_charge()
+
     def submit_unplug(self):
-        """Stop the hum and queue the charger-off cue on external power loss."""
-        self.stop_charge()
+        """Send the charger-off cue through the already-open charger stream."""
+        with self.lock:
+            self.charge_connected = False
+            self.charge_unplug.set()
+            active = self.charge_active
+        self.discard_charge()
+        if active:
+            # The stream switches to the off cue at the next chunk boundary.
+            return
         if not getattr(self.args, "charge_unplug_sound", False):
             return
         if getattr(self.args, "dry_run", False):
@@ -1076,7 +1138,8 @@ class ActionRunner:
         if getattr(self.args, "dry_run", False):
             LOG.info("charger: full charge reached; sound skipped (dry run)")
             return
-        self.stop_charge()
+        # Keep the charger stream open while plugged so a later unplug cue
+        # still starts without a new player's connection latency.
         try:
             self.effects.put_nowait(("full", suspend_offset()))
         except queue.Full:
@@ -1102,7 +1165,8 @@ class ActionRunner:
             with self.lock:
                 self.processes.discard(process)
 
-    def play_stream(self, command, chunks, timeout, marker, cancel=None, charge=False):
+    def play_stream(self, command, chunks, timeout, marker, cancel=None, charge=False,
+                    bytes_per_second=None, start_delay=0.0):
         """Feed generated PCM chunks to a player without a prebaked WAV."""
         with self.lock:
             if self.stop.is_set():
@@ -1113,11 +1177,29 @@ class ActionRunner:
             if stale_action(marker):
                 LOG.info("queued action skipped: system resumed before execution")
                 return
-            process = subprocess.Popen(command, stdin=subprocess.PIPE)
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, bufsize=0)
             self.processes.add(process)
             if charge:
                 self.charge_process = process
+        if charge and bytes_per_second:
+            # Keep the player close to real time instead of filling the pipe
+            # with the whole effect. A small buffer bounds unplug latency.
+            try:
+                fcntl.fcntl(process.stdin.fileno(), fcntl.F_SETPIPE_SZ,
+                            CHARGE_PIPE_BYTES)
+            except (AttributeError, OSError):
+                pass
         try:
+            if start_delay:
+                # Give pw-play time to reach its streaming state. Writing
+                # during connection setup just fills the pipe ahead of playback
+                # and delays a later unplug cue.
+                if charge:
+                    self.charge_unplug.wait(start_delay)
+                else:
+                    time.sleep(start_delay)
+            started = time.monotonic()
+            written = 0
             try:
                 for chunk in chunks:
                     if (self.stop.is_set() or stale_action(marker)
@@ -1125,6 +1207,12 @@ class ActionRunner:
                         LOG.info("streamed audio interrupted")
                         break
                     process.stdin.write(chunk)
+                    if bytes_per_second:
+                        written += len(chunk)
+                        delay = (started + written / bytes_per_second
+                                 - CHARGE_WRITE_LEAD - time.monotonic())
+                        if delay > 0:
+                            time.sleep(delay)
             except BrokenPipeError:
                 pass  # The player exited; the wait below reports its status.
             finally:
@@ -1188,38 +1276,96 @@ class ActionRunner:
             finally:
                 tasks.task_done()
 
+    def play_charge_session(self, kind, marker):
+        """Play plug audio, then keep the same stream primed for the off cue."""
+        with self.lock:
+            if (not self.charge_connected or self.stop.is_set()
+                    or self.charge_cancel.is_set() or self.charge_unplug.is_set()):
+                return
+            self.charge_active = True
+        try:
+            source = getattr(self.args, "charge_file",
+                             charge_asset(getattr(self.args, "assets", DEFAULT_ASSETS)))
+            start_source = getattr(self.args, "charge_start_file",
+                                   charge_start_asset(getattr(self.args, "assets",
+                                                               DEFAULT_ASSETS)))
+            loop_ms = getattr(self.args, "charge_loop_ms", DEFAULT_CHARGE_LOOP_MS)
+            fade_ms = getattr(self.args, "charge_fade_ms", DEFAULT_CHARGE_FADE_MS)
+            fmt, hum_chunks = charge_audio(source, loop_ms, fade_ms,
+                                           start_source=start_source)
+            channels, width, rate = fmt
+            unplug_enabled = bool(getattr(self.args, "charge_unplug_sound", False))
+            cue = b""
+            if unplug_enabled:
+                cue_path = getattr(self.args, "charge_unplug_file",
+                                   charge_unplug_asset(getattr(self.args, "assets",
+                                                               DEFAULT_ASSETS)))
+                cue_fmt, cue_frames = read_pcm(cue_path)
+                if cue_fmt != fmt:
+                    raise ValueError(f"{cue_path}: unplug cue must match the charger PCM format")
+                cue = scale_pcm(cue_frames, width, CHARGE_UNPLUG_GAIN)
+            command = ["pw-play", "--raw", f"--format={CHARGE_FORMATS[width]}",
+                       f"--rate={rate}", f"--channels={channels}",
+                       f"--volume={getattr(self.args, 'volume', 0.65)}",
+                       "--latency=50ms", "-"]
+            timeout = max(30.0, (loop_ms + fade_ms + CHARGE_FADE_IN_MS) / 1000 + 10)
+            if kind == "plug":
+                LOG.info("charger: playing start cue, then %.1f s hum and %.1f s fade",
+                         loop_ms / 1000, fade_ms / 1000)
+            else:
+                LOG.info("charger: stream primed for unplug cue")
+
+            def session_chunks():
+                if kind == "plug":
+                    for chunk in hum_chunks:
+                        if (self.charge_unplug.is_set() or self.charge_cancel.is_set()
+                                or self.stop.is_set()):
+                            break
+                        yield chunk
+                if unplug_enabled:
+                    # Keep stdin open but write nothing while idle. The player
+                    # stays connected, so the off cue starts without a new
+                    # process's latency and without buffering minutes of silence.
+                    while not (self.charge_unplug.is_set() or self.charge_cancel.is_set()
+                               or self.stop.is_set()):
+                        self.charge_unplug.wait(0.1)
+                    if (self.charge_unplug.is_set() and not self.charge_cancel.is_set()
+                            and not self.stop.is_set()):
+                        LOG.info("charger: playing unplug sound")
+                        yield cue
+
+            self.play_stream(command, session_chunks(), timeout, marker,
+                             cancel=self.charge_cancel, charge=True,
+                             bytes_per_second=channels * width * rate,
+                             start_delay=CHARGE_START_DELAY if kind == "plug" else 0.0)
+        finally:
+            with self.lock:
+                self.charge_active = False
+
     def charge_work(self):
         while not self.stop.is_set():
-            marker = self.charge.get()
-            if marker is None:
+            item = self.charge.get()
+            if item is None:
                 self.charge.task_done()
                 return
+            kind, marker = item
             try:
-                if self.charge_cancel.is_set():
+                with self.lock:
+                    connected = self.charge_connected
+                    if connected:
+                        # This item is the latest plug/prime after any unplug
+                        # cue has finished, so start its session clean.
+                        self.charge_unplug.clear()
+                if not connected:
                     LOG.info("charger sound skipped: external power disconnected")
+                    continue
+                if self.charge_cancel.is_set():
+                    LOG.info("charger sound skipped: cancelled")
                     continue
                 if stale_action(marker):
                     LOG.info("charger sound skipped: queued before resume")
                     continue
-                source = getattr(self.args, "charge_file",
-                                 charge_asset(getattr(self.args, "assets", DEFAULT_ASSETS)))
-                start_source = getattr(self.args, "charge_start_file",
-                                       charge_start_asset(getattr(self.args, "assets",
-                                                                   DEFAULT_ASSETS)))
-                loop_ms = getattr(self.args, "charge_loop_ms", DEFAULT_CHARGE_LOOP_MS)
-                fade_ms = getattr(self.args, "charge_fade_ms", DEFAULT_CHARGE_FADE_MS)
-                fmt, chunks = charge_audio(source, loop_ms, fade_ms,
-                                           start_source=start_source)
-                channels, width, rate = fmt
-                command = ["pw-play", "--raw", f"--format={CHARGE_FORMATS[width]}",
-                           f"--rate={rate}", f"--channels={channels}",
-                           f"--volume={getattr(self.args, 'volume', 0.65)}",
-                           "--latency=50ms", "-"]
-                LOG.info("charger: playing start cue, then %.1f s hum and %.1f s fade",
-                         loop_ms / 1000, fade_ms / 1000)
-                timeout = max(30.0, (loop_ms + fade_ms + CHARGE_FADE_IN_MS) / 1000 + 10)
-                self.play_stream(command, chunks, timeout, marker,
-                                 cancel=self.charge_cancel, charge=True)
+                self.play_charge_session(kind, marker)
             except Exception as error:
                 # Charger audio is decorative; never take the power button down
                 # just because an asset or playback command is unavailable.
@@ -1366,7 +1512,9 @@ def run(args):
                     args.charge_unplug_sound = args.charge_full_sound = False
                 if args.charge_unplug_sound:
                     try:
-                        read_pcm(args.charge_unplug_file)
+                        unplug_format = read_pcm(args.charge_unplug_file)[0]
+                        if unplug_format != loop_format:
+                            raise ValueError("charger loop and unplug cue PCM formats differ")
                     except (OSError, ValueError, wave.Error) as error:
                         LOG.warning("charger unplug sound unavailable (%s); continuing without it", error)
                         args.charge_unplug_sound = False
@@ -1416,6 +1564,8 @@ def run(args):
             guard_until, dropping, buffer = 0.0, False, b""
             sleeping = False
             plugged = read_external_power() if charge_enabled else None
+            if charge_enabled and args.charge_unplug_sound and plugged is True:
+                runner.submit_prime()
             full_armed = (charge_enabled and args.charge_full_sound and plugged is True
                           and battery_full() is False)
             next_charge_poll = time.monotonic() + CHARGE_POLL_SECONDS if charge_enabled else None
@@ -1598,7 +1748,9 @@ def doctor(args):
                 raise ValueError("charger loop and start cue PCM formats differ")
             charge["channels"], charge["sample_width"], charge["sample_rate"] = fmt
             if unplug_enabled:
-                read_pcm(unplug_source)
+                unplug_fmt, _ = read_pcm(unplug_source)
+                if unplug_fmt != fmt:
+                    raise ValueError("charger loop and unplug cue PCM formats differ")
         report["charge_sound"] = charge
     except (OSError, ValueError, wave.Error) as error:
         report["charge_sound"] = {"error": str(error)}

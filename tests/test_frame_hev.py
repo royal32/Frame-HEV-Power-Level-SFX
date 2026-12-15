@@ -630,12 +630,12 @@ class ChargerTests(unittest.TestCase):
             runner.submit_charge()
             runner.submit_charge()
         self.assertEqual(runner.charge.qsize(), 1)
-        self.assertEqual(runner.charge.get_nowait(), 4)
+        self.assertEqual(runner.charge.get_nowait(), ("plug", 4))
         runner.charge.task_done()
 
-        runner.charge.put(7)
+        runner.charge.put(("plug", 7))
         chunks = iter([b"\x80"])
-        with (mock.patch.object(runner.stop, "is_set", side_effect=[False, True]),
+        with (mock.patch.object(runner.stop, "is_set", side_effect=[False, False, True]),
               mock.patch.object(hev, "stale_action", return_value=False),
               mock.patch.object(hev, "charge_audio", return_value=((1, 1, 8000), chunks)),
               mock.patch.object(runner, "play_stream") as play):
@@ -643,7 +643,7 @@ class ChargerTests(unittest.TestCase):
         command, streamed, timeout, marker = play.call_args.args
         self.assertEqual(command[:2], ["pw-play", "--raw"])
         self.assertIn("--format=u8", command)
-        self.assertIs(streamed, chunks)
+        self.assertEqual(list(streamed), [b"\x80"])
         self.assertGreaterEqual(timeout, 30)
         self.assertEqual(marker, 7)
         self.assertIs(play.call_args.kwargs["cancel"], runner.charge_cancel)
@@ -664,7 +664,7 @@ class ChargerTests(unittest.TestCase):
             runner.play_stream(["pw-play", "--raw", "-"],
                                iter([b"abc", b"def"]), 10, 3)
         popen.assert_called_once_with(["pw-play", "--raw", "-"],
-                                     stdin=hev.subprocess.PIPE)
+                                     stdin=hev.subprocess.PIPE, bufsize=0)
         self.assertEqual(process.stdin.write.call_args_list,
                          [mock.call(b"abc"), mock.call(b"def")])
         process.stdin.close.assert_called_once_with()
@@ -703,6 +703,126 @@ class ChargerTests(unittest.TestCase):
         process.terminate.assert_called_once_with()
         self.assertTrue(runner.charge.empty())
         self.assertEqual(runner.charge.unfinished_tasks, 0)
+
+    def test_submit_unplug_uses_open_stream_or_falls_back(self):
+        args = SimpleNamespace(button="power", dry_run=False, charge_sound=True,
+                               charge_unplug_sound=True)
+        with mock.patch.object(hev.threading, "Thread"):
+            runner = hev.ActionRunner(args)
+        runner.charge_active = True
+        with mock.patch.object(hev, "suspend_offset", return_value=5):
+            runner.submit_unplug()
+        self.assertTrue(runner.charge_unplug.is_set())
+        self.assertTrue(runner.effects.empty())
+
+        runner.charge_active = False
+        runner.charge_unplug.clear()
+        with mock.patch.object(hev, "suspend_offset", return_value=6):
+            runner.submit_unplug()
+        self.assertEqual(runner.effects.get_nowait(), ("unplug", 6))
+        runner.effects.task_done()
+
+    def test_rapid_replug_keeps_the_off_cue_then_starts_a_fresh_plug(self):
+        args = SimpleNamespace(button="power", dry_run=False, charge_sound=True,
+                               charge_unplug_sound=True)
+        with mock.patch.object(hev.threading, "Thread"):
+            runner = hev.ActionRunner(args)
+        runner.charge_connected = True
+        runner.charge_active = True
+        with mock.patch.object(hev, "suspend_offset", return_value=8):
+            runner.submit_unplug()
+            runner.submit_charge()
+        self.assertTrue(runner.charge_unplug.is_set())
+        self.assertEqual(runner.charge.qsize(), 1)
+        self.assertTrue(runner.effects.empty())
+
+        runner.charge_active = False
+        with (mock.patch.object(runner.stop, "is_set", side_effect=[False, True]),
+              mock.patch.object(hev, "stale_action", return_value=False),
+              mock.patch.object(runner, "play_charge_session") as play):
+            runner.charge_work()
+        self.assertFalse(runner.charge_unplug.is_set())
+        play.assert_called_once_with("plug", 8)
+        self.assertEqual(runner.charge.unfinished_tasks, 0)
+
+    def test_queued_plug_is_skipped_if_power_is_still_disconnected(self):
+        args = SimpleNamespace(button="power", dry_run=False, charge_sound=True,
+                               charge_unplug_sound=True)
+        with mock.patch.object(hev.threading, "Thread"):
+            runner = hev.ActionRunner(args)
+        runner.charge_connected = False
+        runner.charge.put(("plug", 9))
+        with (mock.patch.object(runner.stop, "is_set", side_effect=[False, True]),
+              mock.patch.object(runner, "play_charge_session") as play):
+            runner.charge_work()
+        play.assert_not_called()
+        self.assertEqual(runner.charge.unfinished_tasks, 0)
+
+    def test_unplug_cue_reuses_the_open_stream_and_is_boosted(self):
+        args = SimpleNamespace(button="power", dry_run=False, charge_sound=True,
+                               charge_unplug_sound=True,
+                               charge_file=Path("/charge.wav"),
+                               charge_start_file=Path("/start.wav"),
+                               charge_unplug_file=Path("/off.wav"),
+                               charge_loop_ms=1000, charge_fade_ms=0, volume=0.65)
+        with mock.patch.object(hev.threading, "Thread"):
+            runner = hev.ActionRunner(args)
+        runner.charge_connected = True
+        hum_chunks = iter([b"hum1", b"hum2"])
+
+        def play(command, streamed, timeout, marker, **kwargs):
+            self.assertTrue(runner.charge_active)
+            self.assertEqual(next(streamed), b"hum1")
+            runner.charge_unplug.set()
+            self.assertEqual(list(streamed), [b"\x0d\x2a"])
+
+        with (mock.patch.object(hev, "charge_audio",
+                                return_value=((1, 1, 8000), hum_chunks)),
+              mock.patch.object(hev, "read_pcm",
+                                return_value=((1, 1, 8000), b"\x40\x50")),
+              mock.patch.object(runner, "play_stream", side_effect=play) as playback):
+            runner.play_charge_session("plug", 7)
+        self.assertFalse(runner.charge_active)
+        command = playback.call_args.args[0]
+        self.assertEqual(command[:2], ["pw-play", "--raw"])
+        self.assertIn("--format=u8", command)
+
+    def test_prime_session_stays_idle_until_the_off_cue(self):
+        args = SimpleNamespace(button="power", dry_run=False, charge_sound=True,
+                               charge_unplug_sound=True,
+                               charge_file=Path("/charge.wav"),
+                               charge_start_file=Path("/start.wav"),
+                               charge_unplug_file=Path("/off.wav"),
+                               charge_loop_ms=1000, charge_fade_ms=0, volume=0.65)
+        with mock.patch.object(hev.threading, "Thread"):
+            runner = hev.ActionRunner(args)
+        runner.charge_connected = True
+
+        def unplug():
+            time.sleep(0.05)
+            runner.charge_unplug.set()
+
+        def play(command, streamed, timeout, marker, **kwargs):
+            self.assertTrue(runner.charge_active)
+            timer = hev.threading.Thread(target=unplug)
+            timer.start()
+            self.assertEqual(list(streamed), [b"\x0d\x2a"])
+            timer.join()
+
+        with (mock.patch.object(hev, "charge_audio",
+                                return_value=((1, 1, 8000), iter([]))),
+              mock.patch.object(hev, "read_pcm",
+                                return_value=((1, 1, 8000), b"\x40\x50")),
+              mock.patch.object(runner, "play_stream", side_effect=play)):
+            runner.play_charge_session("prime", 7)
+        self.assertFalse(runner.charge_active)
+
+    def test_scale_pcm_clamps_instead_of_wrapping(self):
+        self.assertEqual(hev.scale_pcm(b"\x00\x80\xff", 1, 2.0),
+                         b"\x00\x80\xff")
+        samples = struct.pack("<hh", 20000, -20000)
+        self.assertEqual(hev.scale_pcm(samples, 2, 2.0),
+                         struct.pack("<hh", 32767, -32768))
 
     def test_effect_worker_plays_unplug_and_full_charge(self):
         assets = Path("/assets/fvox")
@@ -862,6 +982,7 @@ class RuntimeSafetyTests(unittest.TestCase):
             runner, _, _ = self.exercise_runtime(
                 [(6.1, 0, [], b"", [], None)], charge_sound=True,
                 charge_unplug_sound=True)
+        runner.submit_prime.assert_called_once_with()
         runner.submit_unplug.assert_called_once_with()
         runner.submit_charge.assert_not_called()
 
