@@ -412,3 +412,9 @@ Validated on the Deck and Frame on December 15, 2026.
   the hum, played the off cue, and produced no warning. The user reported the
   quick cutoff working; the cancellation path is also covered by the automated
   tests.
+- On a live 100% charge, repeated 99/100 gauge wiggles replayed the full-charge
+  phrase every 15–30 seconds (logs from 14:46–14:52). The transition now
+  latches in `notified` until disconnect, so the phrase plays at most once per
+  connected session; the 163-test suite covers the jitter and replug behavior.
+  The fixed build was installed on the Frame at 14:53 with live settings
+  preserved, the service active, and `doctor` reporting `ok: true`.
