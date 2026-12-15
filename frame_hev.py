@@ -37,6 +37,7 @@ DEFAULT_ASSETS = Path(__file__).resolve().parent / "assets" / "fvox"
 DEFAULT_CHARGE_SOUND = "on"
 DEFAULT_CHARGE_LOOP_MS = 5000
 DEFAULT_CHARGE_FADE_MS = 5000
+CHARGE_FADE_IN_MS = 250
 CHARGE_POLL_SECONDS = 5.0
 DEFAULT_THRESHOLDS = "20,10,5"
 DEFAULT_THRESHOLD_POLL = 120.0
@@ -594,14 +595,18 @@ def compose_wave(assets, percent, cache=None):
     return output
 
 
-def mix_pcm(base, overlay, width):
-    """Mix an overlay into the start of PCM bytes, saturating at full scale."""
-    length = min(len(base), len(overlay))
+def mix_pcm(base, overlay, width, offset=0):
+    """Mix an overlay into PCM bytes at a byte offset, saturating at full scale."""
+    offset = max(0, min(len(base), offset))
+    length = min(len(base) - offset, len(overlay))
     if width == 1:
         mixed = bytearray(base)
         for index in range(length):
-            mixed[index] = max(0, min(255, mixed[index] + overlay[index] - 128))
+            position = offset + index
+            mixed[position] = max(0, min(255, mixed[position] + overlay[index] - 128))
         return bytes(mixed)
+    if offset % 2:
+        raise ValueError("16-bit PCM overlay offset must be even")
     samples = array.array("h")
     samples.frombytes(base)
     start = array.array("h")
@@ -609,8 +614,50 @@ def mix_pcm(base, overlay, width):
     if sys.byteorder != "little":
         samples.byteswap()
         start.byteswap()
+    sample_offset = offset // 2
     for index, sample in enumerate(start):
-        samples[index] = max(-32768, min(32767, samples[index] + sample))
+        position = sample_offset + index
+        samples[position] = max(-32768, min(32767, samples[position] + sample))
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return samples.tobytes()
+
+
+def apply_gain(pcm, width, channels, first_frame, frame_count, fade_in):
+    """Apply a linear-cosine gain envelope to a run of PCM frames."""
+    frame_bytes = channels * width
+    total_frames = len(pcm) // frame_bytes
+    first_frame = max(0, min(total_frames, first_frame))
+    frame_count = max(0, min(frame_count, total_frames - first_frame))
+    if not frame_count:
+        return pcm
+    divisor = max(1, frame_count - 1)
+
+    def gain_at(frame):
+        if frame_count == 1:
+            return 0.0
+        phase = math.pi * frame / divisor
+        return 0.5 * (1 - math.cos(phase)) if fade_in else 0.5 * (1 + math.cos(phase))
+
+    if width == 1:
+        data = bytearray(pcm)
+        for frame in range(frame_count):
+            gain = gain_at(frame)
+            base = (first_frame + frame) * channels
+            for channel in range(channels):
+                position = base + channel
+                data[position] = max(0, min(255, int(round(128 + (data[position] - 128) * gain))))
+        return bytes(data)
+    samples = array.array("h")
+    samples.frombytes(pcm)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    for frame in range(frame_count):
+        gain = gain_at(frame)
+        base = (first_frame + frame) * channels
+        for channel in range(channels):
+            position = base + channel
+            samples[position] = int(round(samples[position] * gain))
     if sys.byteorder != "little":
         samples.byteswap()
     return samples.tobytes()
@@ -619,15 +666,17 @@ def mix_pcm(base, overlay, width):
 def compose_charge_sound(source, loop_ms=DEFAULT_CHARGE_LOOP_MS,
                          fade_ms=DEFAULT_CHARGE_FADE_MS, cache=None,
                          start_source=None):
-    """Loop the charger hum and mix in the game's start cue when supplied.
+    """Play the start cue, fade in the hum, loop it, then fade it out.
 
-    The output is generated once per source/settings combination. A zero fade
-    leaves the looped audio untouched. If the fade is longer than the loop, the
-    whole sound fades from its first sample.
+    ``loop_ms`` is the hum duration after the cue and before the fade-out.
+    When a start cue is supplied, the hum begins ``CHARGE_FADE_IN_MS`` before
+    the cue ends and fades in under its tail. The fade-out is added after the
+    loop and disabled when ``fade_ms`` is zero.
     """
     source = Path(source)
     fmt, frames = read_pcm(source)
     channels, width, rate = fmt
+    frame_bytes = channels * width
     if width not in (1, 2):
         raise ValueError(f"{source}: charger sound must use 8-bit or 16-bit PCM")
     if not frames:
@@ -637,50 +686,36 @@ def compose_charge_sound(source, loop_ms=DEFAULT_CHARGE_LOOP_MS,
         start_fmt, start_frames = read_pcm(start_source)
         if start_fmt != fmt:
             raise ValueError(f"{start_source}: charger start cue must match the loop PCM format")
-    target_frames = max(1, int(round(rate * loop_ms / 1000)))
-    frame_bytes = channels * width
-    target_bytes = target_frames * frame_bytes
-    looped = (frames * (target_bytes // len(frames) + 1))[:target_bytes]
-    if start_source is not None:
-        looped = mix_pcm(looped, start_frames, width)
-    fade_frames = min(target_frames, max(0, int(round(rate * fade_ms / 1000))))
-    fade_start = target_frames - fade_frames
-    if not fade_frames:
-        output = looped
-    elif width == 1:
-        output = bytearray(looped)
-        divisor = max(1, fade_frames - 1)
-        for frame in range(fade_start, target_frames):
-            gain = (0.0 if fade_frames == 1 else
-                    0.5 * (1 + math.cos(math.pi * (frame - fade_start) / divisor)))
-            base = frame * channels
-            for channel in range(channels):
-                sample = output[base + channel]
-                output[base + channel] = max(0, min(255, int(round(128 + (sample - 128) * gain))))
+        start_frame_count = len(start_frames) // frame_bytes
     else:
-        samples = array.array("h")
-        samples.frombytes(looped)
-        if sys.byteorder != "little":
-            samples.byteswap()
-        divisor = max(1, fade_frames - 1)
-        for frame in range(fade_start, target_frames):
-            gain = (0.0 if fade_frames == 1 else
-                    0.5 * (1 + math.cos(math.pi * (frame - fade_start) / divisor)))
-            base = frame * channels
-            for channel in range(channels):
-                index = base + channel
-                samples[index] = int(round(samples[index] * gain))
-        if sys.byteorder != "little":
-            samples.byteswap()
-        output = samples.tobytes()
+        start_frame_count = 0
+    loop_frames = max(1, int(round(rate * loop_ms / 1000)))
+    fade_frames = max(0, int(round(rate * fade_ms / 1000)))
+    fade_in_frames = (min(int(round(rate * CHARGE_FADE_IN_MS / 1000)),
+                          loop_frames, start_frame_count)
+                      if start_source is not None else 0)
+    hum_start = start_frame_count - fade_in_frames
+    hum_frames = loop_frames + fade_frames
+    total_frames = max(start_frame_count, hum_start + hum_frames)
+    silence = 128 if width == 1 else 0
+    output = bytearray(bytes([silence]) * (total_frames * frame_bytes))
+    if start_source is not None:
+        output[:len(start_frames)] = start_frames
+    hum_bytes = hum_frames * frame_bytes
+    hum = (frames * (hum_bytes // len(frames) + 1))[:hum_bytes]
+    if fade_in_frames:
+        hum = apply_gain(hum, width, channels, 0, fade_in_frames, True)
+    if fade_frames:
+        hum = apply_gain(hum, width, channels, loop_frames, fade_frames, False)
+    output = mix_pcm(output, hum, width, hum_start * frame_bytes)
 
     digest = hashlib.sha256()
-    digest.update(b"charge-v2")
+    digest.update(b"charge-v3")
     digest.update(source.read_bytes())
     if start_source is not None:
         digest.update(b"\0start\0")
         digest.update(start_source.read_bytes())
-    digest.update(repr((fmt, loop_ms, fade_ms)).encode())
+    digest.update(repr((fmt, loop_ms, fade_ms, CHARGE_FADE_IN_MS)).encode())
     cache = Path(cache) if cache else Path.home() / ".cache/frame-hev"
     cache.mkdir(parents=True, exist_ok=True)
     destination = cache / f"charge-{digest.hexdigest()[:24]}.wav"
@@ -1050,8 +1085,8 @@ class ActionRunner:
                 fade_ms = getattr(self.args, "charge_fade_ms", DEFAULT_CHARGE_FADE_MS)
                 path = compose_charge_sound(source, loop_ms, fade_ms,
                                             start_source=start_source)
-                LOG.info("charger: playing %.1f s hum with start beeps and %.1f s fade",
-                         loop_ms / 1000, min(fade_ms, loop_ms) / 1000)
+                LOG.info("charger: playing start cue, then %.1f s hum and %.1f s fade",
+                         loop_ms / 1000, fade_ms / 1000)
                 self.execute(["pw-play", f"--volume={getattr(self.args, 'volume', 0.65)}",
                               str(path)], 30, marker)
             except Exception as error:
@@ -1364,6 +1399,7 @@ def doctor(args):
             "fade_ms": parse_duration_ms(os.environ.get("FRAME_HEV_CHARGE_FADE_MS"),
                                          "FRAME_HEV_CHARGE_FADE_MS",
                                          DEFAULT_CHARGE_FADE_MS, 0),
+            "fade_in_ms": CHARGE_FADE_IN_MS,
         }
         if enabled:
             fmt, _ = read_pcm(source)

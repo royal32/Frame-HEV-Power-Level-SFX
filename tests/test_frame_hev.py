@@ -513,9 +513,10 @@ class ChargerTests(unittest.TestCase):
             output = hev.compose_charge_sound(source, 1000, 500, root / "cache")
             self.assertEqual(hev.read_pcm(output)[0], (1, 1, 8000))
             frames = hev.read_pcm(output)[1]
-            self.assertEqual(len(frames), 8000)
+            self.assertEqual(len(frames), 12000)
             self.assertEqual(frames[0], 255)
-            self.assertGreaterEqual(frames[4000], 250)
+            self.assertEqual(frames[7999], 255)
+            self.assertEqual(frames[8000], 255)
             self.assertEqual(frames[-1], 128)
             self.assertEqual(output, hev.compose_charge_sound(source, 1000, 500, root / "cache"))
 
@@ -535,13 +536,31 @@ class ChargerTests(unittest.TestCase):
                                               start_source=start)
             frames = hev.read_pcm(output)[1]
             self.assertEqual(len(frames), 8000)
-            self.assertEqual(frames[:800], bytes([172]) * 800)
+            self.assertEqual(frames[0], 200)
+            self.assertEqual(frames[799], 172)
             self.assertEqual(frames[800:], bytes([100]) * 7200)
 
             changed_start = self.source(root, name="suitchargeok1.wav", value=150)
             changed = hev.compose_charge_sound(loop, 1000, 0, root / "cache",
                                                start_source=changed_start)
             self.assertNotEqual(changed, output)
+
+    def test_start_cue_finishes_before_the_loop_and_fade_out(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            loop = self.source(root, frames=3000, value=100)
+            start = self.source(root, name="suitchargeok1.wav", frames=3000, value=200)
+            output = hev.compose_charge_sound(loop, 1000, 500, root / "cache",
+                                              start_source=start)
+            frames = hev.read_pcm(output)[1]
+            self.assertEqual(len(frames), 13000)
+            self.assertEqual(frames[0], 200)
+            self.assertEqual(frames[999], 200)
+            self.assertEqual(frames[1000], 200)
+            self.assertEqual(frames[2999], 172)
+            self.assertEqual(frames[3000], 100)
+            self.assertEqual(frames[8999], 100)
+            self.assertEqual(frames[-1], 128)
 
     def test_start_cue_requires_matching_pcm_format(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -560,7 +579,8 @@ class ChargerTests(unittest.TestCase):
             output = hev.compose_charge_sound(loop, 500, 0, root / "cache",
                                               start_source=start)
             samples = struct.unpack("<4000h", hev.read_pcm(output)[1])
-            self.assertEqual(samples[:800], (3000,) * 800)
+            self.assertEqual(samples[0], 2000)
+            self.assertEqual(samples[799], 3000)
             self.assertEqual(samples[800:], (1000,) * 3200)
 
     def test_sixteen_bit_fade_reaches_silence(self):
@@ -569,8 +589,9 @@ class ChargerTests(unittest.TestCase):
             source = self.source(root, width=2, frames=800)
             output = hev.compose_charge_sound(source, 500, 500, root / "cache")
             frames = hev.read_pcm(output)[1]
-            samples = struct.unpack("<4000h", frames)
+            samples = struct.unpack("<8000h", frames)
             self.assertEqual(samples[0], 10_000)
+            self.assertEqual(samples[3999], 10_000)
             self.assertEqual(samples[-1], 0)
 
     def test_settings_and_parsers(self):

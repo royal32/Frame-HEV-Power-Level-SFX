@@ -18,10 +18,10 @@ FRAME_HEV_THRESHOLD_POLL=120
 # Play the HEV charging-station start beeps and hum when external power connects.
 # Set to off to disable the sound entirely.
 FRAME_HEV_CHARGE_SOUND=on
-# Total charger sound length in milliseconds. The source loops as needed.
+# Hum duration in milliseconds after the start cue, before the fade-out.
+# The hum starts 250 ms before the cue ends and fades in under its tail.
 FRAME_HEV_CHARGE_LOOP_MS=5000
-# Fade-out length in milliseconds. 0 keeps the full volume to the end.
-# A fade longer than the loop simply fades from the first sample.
+# Fade-out length in milliseconds after the hum loop. 0 disables the fade.
 FRAME_HEV_CHARGE_FADE_MS=5000
 # Which gauge to follow: kernel (the OS level the headset shuts down on),
 # steamvr (the percentage Steam displays), auto (SteamVR, then kernel), or

@@ -319,13 +319,14 @@ Validated on the Deck and the Frame on December 15, 2026.
 
 Validated on the Deck and Frame on December 15, 2026.
 
-- All 149 Python tests pass on both hosts. New coverage includes line-power
+- All 150 Python tests pass on both hosts. New coverage includes line-power
   `online` detection at 100% (`Full`), battery-status fallback, false-to-true
   plug transitions without a startup sound, coalesced UPower changes, a failed
   UPower subscription falling back to polling, loop/fade generation for 8-bit
-  and 16-bit PCM, mixing the charger start cue over the loop, matching PCM
-  formats, fade disable, generated-file caching, bounded effect submission,
-  dry-run behavior, and the dedicated playback worker.
+  and 16-bit PCM, mixing the charger start cue under a hum fade-in, delaying
+  the loop until the cue is nearly finished, matching PCM formats, fade
+  disable, generated-file caching, bounded effect submission, dry-run
+  behavior, and the dedicated playback worker.
 - A clean fetch downloaded and verified all 36 clips, including the charger
   loop and start cue. The real `items/suitcharge1.wav` asset is 22,974 bytes,
   22,731 frames, unsigned 8-bit mono 11025 Hz, SHA-256
@@ -333,9 +334,11 @@ Validated on the Deck and Frame on December 15, 2026.
   The real `items/suitchargeok1.wav` start cue is 16,412 bytes, 16,285 frames,
   the same PCM format, SHA-256
   `00baad51adaa3f5d6664e85ae5442221db6818bfd85124c164324d22f6723ab2`.
-  The default 5000 ms loop and 5000 ms fade generated a 55,125-frame WAV whose
-  final sample was the 8-bit silence value; a 0 ms fade produced an unmodified
-  loop.
+  The default 5000 ms hum plus 5000 ms fade generated a 123,779-frame WAV: the
+  16,285-frame start cue stayed at full volume while a 2,756-frame hum
+  crossfade began under its tail, followed by the hum loop and the five-second
+  fade. The final sample was the 8-bit silence value; a 0 ms fade ended after
+  the start cue and hum loop.
 - `frame_hev.py doctor` against the copied Frame assets reported `ok: true`,
   32 verified voice clips, and both charger clips at 11025 Hz with the 5000 ms
   loop and fade defaults.

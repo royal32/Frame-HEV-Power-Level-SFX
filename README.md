@@ -7,7 +7,7 @@ in the original Half-Life HEV suit voice.
 - **Double press:** puts the Frame to sleep.
 - **Hold:** opens Steam's normal power menu.
 - **Automatic announcements:** speaks 20%, 10%, and 5% as the battery drains.
-- **Plug in:** plays the HEV charging-station start beeps and hum, fading out over five seconds.
+- **Plug in:** plays the HEV charging-station start beeps, then a fading hum.
 
 These are the defaults. You can change which gesture does what during
 installation; see [Choose different power gestures](#choose-different-power-gestures).
@@ -211,8 +211,8 @@ Edit `~/.config/frame-hev/environment`, then run
 | `FRAME_HEV_THRESHOLD_POLL` | `120` | Seconds between battery checks for those announcements |
 | `FRAME_HEV_BATTERY_SOURCE` | `kernel` | `kernel` (OS gauge), `steamvr` (Steam's display), `auto`, or `lowest` |
 | `FRAME_HEV_CHARGE_SOUND` | `on` | Play the charging-station start beeps and hum when external power connects; `off` disables it |
-| `FRAME_HEV_CHARGE_LOOP_MS` | `5000` | Total charger sound length in milliseconds; the source loops as needed |
-| `FRAME_HEV_CHARGE_FADE_MS` | `5000` | Fade-out length in milliseconds; `0` disables the fade |
+| `FRAME_HEV_CHARGE_LOOP_MS` | `5000` | Hum duration after the start cue and before the fade-out |
+| `FRAME_HEV_CHARGE_FADE_MS` | `5000` | Fade-out length after the hum loop; `0` disables the fade |
 | `FRAME_HEV_UPDATE_REPO` | `SolacianAllie/Frame-HEV-Power-Level-SFX` | GitHub repository checked for updates |
 
 Aux mode also allows the button's normal action to occur. Power mode is the
@@ -266,14 +266,14 @@ remove the line when you are done.
 
 ## Charging sound
 
-Connecting the charger plays both original Half-Life charging-station clips:
-the start beeps (`sound/items/suitchargeok1.wav`) mixed over the beginning of
-the hum (`sound/items/suitcharge1.wav`). The hum is short, so it is looped to
-`FRAME_HEV_CHARGE_LOOP_MS` and the combined sound fades over
-`FRAME_HEV_CHARGE_FADE_MS`. Both default to five seconds: start beeps over a
-fading hum. Set the loop longer for a full-volume section before the fade, or
-set the fade to `0` to keep the full volume through the end. A fade longer than
-the loop simply fades from the first sample.
+Connecting the charger plays both original Half-Life charging-station clips.
+The start beeps (`sound/items/suitchargeok1.wav`) play first at full volume.
+The hum (`sound/items/suitcharge1.wav`) begins 250 ms before the beeps finish
+and fades in under their tail. It then loops for `FRAME_HEV_CHARGE_LOOP_MS`
+before fading out over `FRAME_HEV_CHARGE_FADE_MS`. Both default to five
+seconds, so the default effect is roughly 1.5 seconds of beeps, five seconds of
+hum, and a five-second fade. Set the fade to `0` to end at full volume
+immediately after the loop.
 
 The sound is triggered by a line/USB supply reporting `online=1`, not by the
 battery's `Charging` status. That matters at 100% (`Full`), when the battery is
