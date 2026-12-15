@@ -417,7 +417,7 @@ class Panel(Gtk.Window):
 
         section("Power button")
         radios = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        power = Gtk.RadioButton.new_with_label(None, "Double-tap the power button")
+        power = Gtk.RadioButton.new_with_label(None, "Use the power button")
         aux = Gtk.RadioButton.new_with_label_from_widget(power, "Use the button above power instead")
         (aux if values.get("FRAME_HEV_BUTTON") == "aux" else power).set_active(True)
         radios.pack_start(power, False, False, 0)

@@ -13,8 +13,9 @@ installation; see [Choose different power gestures](#choose-different-power-gest
 
 > **Fork:** this repository combines customizable power gestures with automatic
 > battery-threshold announcements, a Desktop Mode control panel, and update
-> checks. The FrameDrop button below installs the upstream release; fork builds
-> are published on this repository's releases.
+> checks. The FrameDrop button below installs the upstream release, which does
+> not include these extras; build fork packages from this repository for the
+> complete feature set.
 
 Runs in the background and starts with your Steam session. No root access,
 additional packages, or SteamOS filesystem unlock needed.
@@ -252,8 +253,8 @@ disable automatic announcements. `FRAME_HEV_THRESHOLD_POLL` sets the number of
 seconds between battery checks. Apply either change with
 `~/.local/bin/frame-hev restart`.
 
-Threshold checks read the same gauge as a double tap: the OS level by default,
-SteamVR's displayed percentage when it is selected.
+Threshold checks read the same gauge as a manual announcement: the OS level by
+default, SteamVR's displayed percentage when it is selected.
 
 For a diagnosis, set `FRAME_HEV_DEBUG=1` in the settings and restart. Every
 poll is then logged with its reading, gauge, charging state, and armed levels;
@@ -334,9 +335,11 @@ downloads and uses verified files already on the Frame. See
 
 ## Development and releases
 
-Tested on SteamOS 0.4.3, variant `vr`, build `20260930.6234839`. Physical double-tap
-announcements and single-press sleep/wake were confirmed. The Windows installer
-is provided, but has not yet been run end-to-end on Windows.
+Tested on SteamOS 0.4.3, variant `vr`, build `20260930.6234839`. Physical
+single-press announcements and double-press sleep were confirmed for this
+fork's defaults; virtual-input runs cover the reversed upstream mapping too.
+The Windows installer is provided, but has not yet been run end-to-end on
+Windows.
 
 ```sh
 python3 -m unittest discover -s tests -v
