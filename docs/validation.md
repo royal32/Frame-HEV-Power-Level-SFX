@@ -325,12 +325,16 @@ Validated on the Deck and Frame on December 15, 2026.
   UPower subscription falling back to polling, loop/fade generation for 8-bit
   and 16-bit PCM, fade disable, generated-file caching, bounded effect
   submission, dry-run behavior, and the dedicated playback worker.
-- The real `items/suitcharge1.wav` asset was downloaded and verified against
-  the manifest: 22,974 bytes, 22,731 frames, unsigned 8-bit mono 11025 Hz,
-  SHA-256 `90e3f34e5ac1bf0fbff37eed4ada54aaa7f694bbe97af7e2951369b876ca3d0f`.
+- A clean fetch downloaded and verified all 35 clips, including the charger
+  loop. The real `items/suitcharge1.wav` asset is 22,974 bytes, 22,731 frames,
+  unsigned 8-bit mono 11025 Hz, SHA-256
+  `90e3f34e5ac1bf0fbff37eed4ada54aaa7f694bbe97af7e2951369b876ca3d0f`.
   The default 5000 ms loop and 5000 ms fade generated a 55,125-frame WAV whose
   final sample was the 8-bit silence value; a 0 ms fade produced an unmodified
   loop.
+- `frame_hev.py doctor` against the copied Frame assets reported `ok: true`,
+  32 verified voice clips, and the charger clip at 11025 Hz with the 5000 ms
+  loop and fade defaults.
 - Plug detection reads line-power `online`, not battery `status=Charging`, so
   a charger connected at 100% still triggers. UPower
   `PropertiesChanged` wakes the input loop; a five-second sysfs check is the
