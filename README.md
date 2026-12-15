@@ -7,7 +7,7 @@ in the original Half-Life HEV suit voice.
 - **Double press:** puts the Frame to sleep.
 - **Hold:** opens Steam's normal power menu.
 - **Automatic announcements:** speaks 20%, 10%, and 5% as the battery drains.
-- **Plug in:** plays the HEV charging-station hum, fading out over five seconds.
+- **Plug in:** plays the HEV charging-station start beeps and hum, fading out over five seconds.
 
 These are the defaults. You can change which gesture does what during
 installation; see [Choose different power gestures](#choose-different-power-gestures).
@@ -210,7 +210,7 @@ Edit `~/.config/frame-hev/environment`, then run
 | `FRAME_HEV_THRESHOLDS` | `20,10,5` | Levels announced automatically while discharging, or `off` |
 | `FRAME_HEV_THRESHOLD_POLL` | `120` | Seconds between battery checks for those announcements |
 | `FRAME_HEV_BATTERY_SOURCE` | `kernel` | `kernel` (OS gauge), `steamvr` (Steam's display), `auto`, or `lowest` |
-| `FRAME_HEV_CHARGE_SOUND` | `on` | Play the charging-station hum when external power connects; `off` disables it |
+| `FRAME_HEV_CHARGE_SOUND` | `on` | Play the charging-station start beeps and hum when external power connects; `off` disables it |
 | `FRAME_HEV_CHARGE_LOOP_MS` | `5000` | Total charger sound length in milliseconds; the source loops as needed |
 | `FRAME_HEV_CHARGE_FADE_MS` | `5000` | Fade-out length in milliseconds; `0` disables the fade |
 | `FRAME_HEV_UPDATE_REPO` | `SolacianAllie/Frame-HEV-Power-Level-SFX` | GitHub repository checked for updates |
@@ -266,13 +266,14 @@ remove the line when you are done.
 
 ## Charging sound
 
-Connecting the charger plays the original Half-Life charging-station hum
-(`sound/items/suitcharge1.wav`). The file is short, so it is looped to
-`FRAME_HEV_CHARGE_LOOP_MS` and its tail fades over
-`FRAME_HEV_CHARGE_FADE_MS`. Both default to five seconds: a five-second fading
-hum. Set the loop longer for a full-volume section before the fade, or set the
-fade to `0` to keep the full volume through the end. A fade longer than the loop
-simply fades from the first sample.
+Connecting the charger plays both original Half-Life charging-station clips:
+the start beeps (`sound/items/suitchargeok1.wav`) mixed over the beginning of
+the hum (`sound/items/suitcharge1.wav`). The hum is short, so it is looped to
+`FRAME_HEV_CHARGE_LOOP_MS` and the combined sound fades over
+`FRAME_HEV_CHARGE_FADE_MS`. Both default to five seconds: start beeps over a
+fading hum. Set the loop longer for a full-volume section before the fade, or
+set the fade to `0` to keep the full volume through the end. A fade longer than
+the loop simply fades from the first sample.
 
 The sound is triggered by a line/USB supply reporting `online=1`, not by the
 battery's `Charging` status. That matters at 100% (`Full`), when the battery is
@@ -303,10 +304,10 @@ than a compromised account.
 ## Audio
 
 The source repository and release downloads contain **no Half-Life audio**.
-The installer fetches the original voice clips and charging-station loop from
-[hl1sfx.com](https://hl1sfx.com/) and verifies their recorded SHA-256 hashes and
-WAV format. Audio remains Valve's property and is not covered by the code's
-license.
+The installer fetches the original voice clips plus the charging-station start
+and loop clips from [hl1sfx.com](https://hl1sfx.com/) and verifies their recorded
+SHA-256 hashes and WAV format. Audio remains Valve's property and is not covered
+by the code's license.
 
 To use loose audio files from your own Half-Life installation, point to its
 `valve`, `sound`, `fvox`, or `items` directory **on the Frame**:

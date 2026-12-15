@@ -450,8 +450,9 @@ class AudioTests(unittest.TestCase):
 
 
 class ChargerTests(unittest.TestCase):
-    def source(self, root, *, width=1, channels=1, rate=8000, frames=800, value=None):
-        path = root / "suitcharge1.wav"
+    def source(self, root, *, width=1, channels=1, rate=8000, frames=800, value=None,
+               name="suitcharge1.wav"):
+        path = root / name
         if width == 1:
             sample = bytes([255 if value is None else value]) * channels
         else:
@@ -524,6 +525,43 @@ class ChargerTests(unittest.TestCase):
             self.source(root, value=200)
             changed = hev.compose_charge_sound(source, 1000, 500, root / "cache")
             self.assertNotEqual(changed, output)
+
+    def test_start_cue_is_mixed_over_the_loop(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            loop = self.source(root, value=100)
+            start = self.source(root, name="suitchargeok1.wav", value=200)
+            output = hev.compose_charge_sound(loop, 1000, 0, root / "cache",
+                                              start_source=start)
+            frames = hev.read_pcm(output)[1]
+            self.assertEqual(len(frames), 8000)
+            self.assertEqual(frames[:800], bytes([172]) * 800)
+            self.assertEqual(frames[800:], bytes([100]) * 7200)
+
+            changed_start = self.source(root, name="suitchargeok1.wav", value=150)
+            changed = hev.compose_charge_sound(loop, 1000, 0, root / "cache",
+                                               start_source=changed_start)
+            self.assertNotEqual(changed, output)
+
+    def test_start_cue_requires_matching_pcm_format(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            loop = self.source(root, value=100)
+            start = self.source(root, width=2, name="suitchargeok1.wav", value=200)
+            with self.assertRaises(ValueError):
+                hev.compose_charge_sound(loop, 1000, 0, root / "cache",
+                                         start_source=start)
+
+    def test_sixteen_bit_start_cue_is_mixed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            loop = self.source(root, width=2, value=1000)
+            start = self.source(root, width=2, name="suitchargeok1.wav", value=2000)
+            output = hev.compose_charge_sound(loop, 500, 0, root / "cache",
+                                              start_source=start)
+            samples = struct.unpack("<4000h", hev.read_pcm(output)[1])
+            self.assertEqual(samples[:800], (3000,) * 800)
+            self.assertEqual(samples[800:], (1000,) * 3200)
 
     def test_sixteen_bit_fade_reaches_silence(self):
         with tempfile.TemporaryDirectory() as temporary:

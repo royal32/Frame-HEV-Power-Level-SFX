@@ -190,6 +190,11 @@ def charge_asset(assets):
     return Path(assets).parent / "items" / "suitcharge1.wav"
 
 
+def charge_start_asset(assets):
+    """Locate the charger start cue beside the installed or source fvox directory."""
+    return Path(assets).parent / "items" / "suitchargeok1.wav"
+
+
 def parse_settings(text):
     """Read a KEY=value environment file into a dict, ignoring comments."""
     values = {}
@@ -589,9 +594,32 @@ def compose_wave(assets, percent, cache=None):
     return output
 
 
+def mix_pcm(base, overlay, width):
+    """Mix an overlay into the start of PCM bytes, saturating at full scale."""
+    length = min(len(base), len(overlay))
+    if width == 1:
+        mixed = bytearray(base)
+        for index in range(length):
+            mixed[index] = max(0, min(255, mixed[index] + overlay[index] - 128))
+        return bytes(mixed)
+    samples = array.array("h")
+    samples.frombytes(base)
+    start = array.array("h")
+    start.frombytes(overlay[:length])
+    if sys.byteorder != "little":
+        samples.byteswap()
+        start.byteswap()
+    for index, sample in enumerate(start):
+        samples[index] = max(-32768, min(32767, samples[index] + sample))
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return samples.tobytes()
+
+
 def compose_charge_sound(source, loop_ms=DEFAULT_CHARGE_LOOP_MS,
-                         fade_ms=DEFAULT_CHARGE_FADE_MS, cache=None):
-    """Loop a WAV to the requested length and fade its tail to silence.
+                         fade_ms=DEFAULT_CHARGE_FADE_MS, cache=None,
+                         start_source=None):
+    """Loop the charger hum and mix in the game's start cue when supplied.
 
     The output is generated once per source/settings combination. A zero fade
     leaves the looped audio untouched. If the fade is longer than the loop, the
@@ -604,10 +632,17 @@ def compose_charge_sound(source, loop_ms=DEFAULT_CHARGE_LOOP_MS,
         raise ValueError(f"{source}: charger sound must use 8-bit or 16-bit PCM")
     if not frames:
         raise ValueError(f"{source}: charger sound is empty")
+    if start_source is not None:
+        start_source = Path(start_source)
+        start_fmt, start_frames = read_pcm(start_source)
+        if start_fmt != fmt:
+            raise ValueError(f"{start_source}: charger start cue must match the loop PCM format")
     target_frames = max(1, int(round(rate * loop_ms / 1000)))
     frame_bytes = channels * width
     target_bytes = target_frames * frame_bytes
     looped = (frames * (target_bytes // len(frames) + 1))[:target_bytes]
+    if start_source is not None:
+        looped = mix_pcm(looped, start_frames, width)
     fade_frames = min(target_frames, max(0, int(round(rate * fade_ms / 1000))))
     fade_start = target_frames - fade_frames
     if not fade_frames:
@@ -640,7 +675,11 @@ def compose_charge_sound(source, loop_ms=DEFAULT_CHARGE_LOOP_MS,
         output = samples.tobytes()
 
     digest = hashlib.sha256()
+    digest.update(b"charge-v2")
     digest.update(source.read_bytes())
+    if start_source is not None:
+        digest.update(b"\0start\0")
+        digest.update(start_source.read_bytes())
     digest.update(repr((fmt, loop_ms, fade_ms)).encode())
     cache = Path(cache) if cache else Path.home() / ".cache/frame-hev"
     cache.mkdir(parents=True, exist_ok=True)
@@ -1004,10 +1043,14 @@ class ActionRunner:
                     continue
                 source = getattr(self.args, "charge_file",
                                  charge_asset(getattr(self.args, "assets", DEFAULT_ASSETS)))
+                start_source = getattr(self.args, "charge_start_file",
+                                       charge_start_asset(getattr(self.args, "assets",
+                                                                   DEFAULT_ASSETS)))
                 loop_ms = getattr(self.args, "charge_loop_ms", DEFAULT_CHARGE_LOOP_MS)
                 fade_ms = getattr(self.args, "charge_fade_ms", DEFAULT_CHARGE_FADE_MS)
-                path = compose_charge_sound(source, loop_ms, fade_ms)
-                LOG.info("charger: playing %.1f s hum with %.1f s fade",
+                path = compose_charge_sound(source, loop_ms, fade_ms,
+                                            start_source=start_source)
+                LOG.info("charger: playing %.1f s hum with start beeps and %.1f s fade",
                          loop_ms / 1000, min(fade_ms, loop_ms) / 1000)
                 self.execute(["pw-play", f"--volume={getattr(self.args, 'volume', 0.65)}",
                               str(path)], 30, marker)
@@ -1113,9 +1156,13 @@ def run(args):
         charge_enabled = bool(getattr(args, "charge_sound", False))
         if charge_enabled:
             args.charge_file = charge_asset(args.assets)
+            args.charge_start_file = charge_start_asset(args.assets)
             if not args.dry_run:
                 try:
-                    read_pcm(args.charge_file)
+                    loop_format = read_pcm(args.charge_file)[0]
+                    start_format = read_pcm(args.charge_start_file)[0]
+                    if loop_format != start_format:
+                        raise ValueError("charger loop and start cue PCM formats differ")
                 except (OSError, ValueError, wave.Error) as error:
                     LOG.warning("charger sound unavailable (%s); continuing without it", error)
                     charge_enabled = False
@@ -1306,9 +1353,11 @@ def doctor(args):
     try:
         enabled = parse_charge_sound(os.environ.get("FRAME_HEV_CHARGE_SOUND", DEFAULT_CHARGE_SOUND))
         source = charge_asset(args.assets)
+        start_source = charge_start_asset(args.assets)
         charge = {
             "enabled": enabled,
             "path": str(source),
+            "start_path": str(start_source),
             "loop_ms": parse_duration_ms(os.environ.get("FRAME_HEV_CHARGE_LOOP_MS"),
                                          "FRAME_HEV_CHARGE_LOOP_MS",
                                          DEFAULT_CHARGE_LOOP_MS, 100),
@@ -1318,6 +1367,9 @@ def doctor(args):
         }
         if enabled:
             fmt, _ = read_pcm(source)
+            start_fmt, _ = read_pcm(start_source)
+            if start_fmt != fmt:
+                raise ValueError("charger loop and start cue PCM formats differ")
             charge["channels"], charge["sample_width"], charge["sample_rate"] = fmt
         report["charge_sound"] = charge
     except (OSError, ValueError, wave.Error) as error:

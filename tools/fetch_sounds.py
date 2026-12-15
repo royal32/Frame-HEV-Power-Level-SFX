@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch or import the original HEV WAV clips and charger loop in assets/manifest.json."""
+"""Fetch or import the original HEV WAV clips and charger sounds in assets/manifest.json."""
 
 from __future__ import annotations
 

@@ -15,7 +15,7 @@ FRAME_HEV_LONG_ACTION=power-menu
 FRAME_HEV_THRESHOLDS=20,10,5
 # Seconds between battery checks for those automatic announcements.
 FRAME_HEV_THRESHOLD_POLL=120
-# Play the HEV charging-station hum when external power connects.
+# Play the HEV charging-station start beeps and hum when external power connects.
 # Set to off to disable the sound entirely.
 FRAME_HEV_CHARGE_SOUND=on
 # Total charger sound length in milliseconds. The source loops as needed.

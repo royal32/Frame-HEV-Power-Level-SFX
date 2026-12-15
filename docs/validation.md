@@ -319,21 +319,25 @@ Validated on the Deck and the Frame on December 15, 2026.
 
 Validated on the Deck and Frame on December 15, 2026.
 
-- All 146 Python tests pass on both hosts. New coverage includes line-power
+- All 149 Python tests pass on both hosts. New coverage includes line-power
   `online` detection at 100% (`Full`), battery-status fallback, false-to-true
   plug transitions without a startup sound, coalesced UPower changes, a failed
   UPower subscription falling back to polling, loop/fade generation for 8-bit
-  and 16-bit PCM, fade disable, generated-file caching, bounded effect
-  submission, dry-run behavior, and the dedicated playback worker.
-- A clean fetch downloaded and verified all 35 clips, including the charger
-  loop. The real `items/suitcharge1.wav` asset is 22,974 bytes, 22,731 frames,
-  unsigned 8-bit mono 11025 Hz, SHA-256
+  and 16-bit PCM, mixing the charger start cue over the loop, matching PCM
+  formats, fade disable, generated-file caching, bounded effect submission,
+  dry-run behavior, and the dedicated playback worker.
+- A clean fetch downloaded and verified all 36 clips, including the charger
+  loop and start cue. The real `items/suitcharge1.wav` asset is 22,974 bytes,
+  22,731 frames, unsigned 8-bit mono 11025 Hz, SHA-256
   `90e3f34e5ac1bf0fbff37eed4ada54aaa7f694bbe97af7e2951369b876ca3d0f`.
+  The real `items/suitchargeok1.wav` start cue is 16,412 bytes, 16,285 frames,
+  the same PCM format, SHA-256
+  `00baad51adaa3f5d6664e85ae5442221db6818bfd85124c164324d22f6723ab2`.
   The default 5000 ms loop and 5000 ms fade generated a 55,125-frame WAV whose
   final sample was the 8-bit silence value; a 0 ms fade produced an unmodified
   loop.
 - `frame_hev.py doctor` against the copied Frame assets reported `ok: true`,
-  32 verified voice clips, and the charger clip at 11025 Hz with the 5000 ms
+  32 verified voice clips, and both charger clips at 11025 Hz with the 5000 ms
   loop and fade defaults.
 - Plug detection reads line-power `online`, not battery `status=Charging`, so
   a charger connected at 100% still triggers. UPower
@@ -343,5 +347,6 @@ Validated on the Deck and Frame on December 15, 2026.
 - `python3 -m py_compile`, `git diff --check`, and `bash -n install.sh` pass.
   The live Frame service and its settings were not changed, and no package was
   published.
-- Not yet checked: a physical unplug/replug on the Frame with the merged
-  runtime deployed, and hearing the effect through the headset.
+- The physical unplug/replug on the Frame was confirmed to trigger the charging
+  sound through the headset. The start-beep mix was added afterward; its
+  physical replay is the remaining check.
