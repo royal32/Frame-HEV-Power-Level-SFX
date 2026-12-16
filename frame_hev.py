@@ -49,6 +49,7 @@ CHARGE_FORMATS = {1: "u8", 2: "s16"}
 CHARGE_POLL_SECONDS = 5.0
 DEFAULT_THRESHOLDS = "20,10,5"
 DEFAULT_THRESHOLD_POLL = 120.0
+DEFAULT_BEEPS = "on"
 DEFAULT_BEEP_THRESHOLD = "20"
 # HEV warning beeps: fvox/(p140) beep, ... — commas play _comma pauses.
 BEEP_ASSETS = ("beep", "_comma")
@@ -186,9 +187,9 @@ def parse_beep_threshold(value):
     return level
 
 
-def announcement_beeps(percent, threshold):
+def announcement_beeps(percent, threshold, enabled=True):
     """Return the warning beep count: 3 low, 2 full, 1 normal, 0 disabled."""
-    if threshold is None:
+    if not enabled or threshold is None:
         return 0
     if not 0 <= percent <= 100:
         raise ValueError("battery percentage must be between 0 and 100")
@@ -209,6 +210,11 @@ def parse_switch(value, name, default="on"):
     if text in ("off", "0", "false", "no", "none", "disabled"):
         return False
     raise ValueError(f"{name} must be on or off")
+
+
+def parse_beeps(value=None):
+    """Return whether warning beeps are enabled."""
+    return parse_switch(value, "FRAME_HEV_BEEPS", DEFAULT_BEEPS)
 
 
 def parse_charge_sound(value=None):
@@ -235,6 +241,14 @@ def beep_threshold_argument(value):
     """argparse type for the low-battery beep cutoff."""
     try:
         return parse_beep_threshold(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
+def beeps_argument(value):
+    """argparse type for the warning beep master switch."""
+    try:
+        return parse_beeps(value)
     except ValueError as error:
         raise argparse.ArgumentTypeError(str(error)) from None
 
@@ -314,6 +328,8 @@ def settings_problem(text):
         if "FRAME_HEV_THRESHOLD_POLL" in values:
             if float(values["FRAME_HEV_THRESHOLD_POLL"]) < 5:
                 return "FRAME_HEV_THRESHOLD_POLL must be at least 5 seconds."
+        if "FRAME_HEV_BEEPS" in values:
+            parse_beeps(values["FRAME_HEV_BEEPS"])
         if "FRAME_HEV_BEEP_THRESHOLD" in values:
             parse_beep_threshold(values["FRAME_HEV_BEEP_THRESHOLD"])
         if "FRAME_HEV_BUTTON" in values and values["FRAME_HEV_BUTTON"] not in ("power", "aux"):
@@ -1137,6 +1153,7 @@ class ActionRunner:
     def __init__(self, args, wake=None, bindings=None):
         self.args = args
         self.wake = wake
+        self.beeps_enabled = parse_beeps(getattr(args, "beeps", DEFAULT_BEEPS))
         self.beep_threshold = parse_beep_threshold(
             getattr(args, "beep_threshold", DEFAULT_BEEP_THRESHOLD))
         self.bindings = dict(DEFAULT_BINDINGS)
@@ -1399,7 +1416,7 @@ class ActionRunner:
                 if action == "announce":
                     source, percent = read_battery()
                     label = source if isinstance(source, str) else "kernel"
-                    beeps = announcement_beeps(percent, self.beep_threshold)
+                    beeps = announcement_beeps(percent, self.beep_threshold, self.beeps_enabled)
                     LOG.info("gesture=%s action=announce percent=%s source=%s phrase=%s beeps=%s",
                              gesture, percent, label, " ".join(phrase(percent)), beeps)
                     path = compose_wave(self.args.assets, percent, beeps=beeps)
@@ -1533,7 +1550,7 @@ class ActionRunner:
                                                                  DEFAULT_ASSETS)))
                     path = s16_wave(source)
                 elif kind == "full":
-                    beeps = announcement_beeps(100, self.beep_threshold)
+                    beeps = announcement_beeps(100, self.beep_threshold, self.beeps_enabled)
                     path = compose_wave(getattr(self.args, "assets", DEFAULT_ASSETS), 100,
                                         beeps=beeps)
                 else:
@@ -1855,6 +1872,7 @@ def doctor(args):
         report["thresholds"] = {
             "levels": list(parse_thresholds(os.environ.get("FRAME_HEV_THRESHOLDS", DEFAULT_THRESHOLDS))),
             "poll_seconds": float(os.environ.get("FRAME_HEV_THRESHOLD_POLL", DEFAULT_THRESHOLD_POLL)),
+            "beeps": parse_beeps(os.environ.get("FRAME_HEV_BEEPS", DEFAULT_BEEPS)),
             "beep_at_or_below": parse_beep_threshold(
                 os.environ.get("FRAME_HEV_BEEP_THRESHOLD", DEFAULT_BEEP_THRESHOLD)),
         }
@@ -1926,10 +1944,13 @@ def parser():
         if command == "announce":
             child.add_argument("--percent", type=int)
         if command in ("announce", "run"):
+            child.add_argument("--beeps", type=beeps_argument,
+                               default=os.environ.get("FRAME_HEV_BEEPS", DEFAULT_BEEPS),
+                               help="enable or disable HEV warning beeps; on or off")
             child.add_argument("--beep-threshold", type=beep_threshold_argument,
                                default=os.environ.get("FRAME_HEV_BEEP_THRESHOLD",
                                                       DEFAULT_BEEP_THRESHOLD),
-                               help="prepend the HEV beep at or below this percentage; 'off' disables")
+                               help="use three warning beeps at or below this percentage; 'off' disables")
         if command == "run":
             child.add_argument("--button", choices=("power", "aux"), default=os.environ.get("FRAME_HEV_BUTTON", "power"))
             child.add_argument("--single-action", choices=ACTIONS,
@@ -2023,7 +2044,7 @@ def main(argv=None):
         else:
             percent = args.percent if args.percent is not None else read_battery()[1]
             words = phrase(percent)
-            beeps = announcement_beeps(percent, args.beep_threshold)
+            beeps = announcement_beeps(percent, args.beep_threshold, args.beeps)
             LOG.info("action=announce percent=%s phrase=%s beeps=%s",
                      percent, " ".join(words), beeps)
             if args.dry_run:

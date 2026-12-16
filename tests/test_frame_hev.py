@@ -933,6 +933,22 @@ class ChargerTests(unittest.TestCase):
         compose.assert_called_once_with(assets, 100, beeps=2)
         self.assertEqual(runner.effects.unfinished_tasks, 0)
 
+    def test_full_charge_sound_respects_warning_beep_switch(self):
+        assets = Path("/assets/fvox")
+        args = SimpleNamespace(button="power", dry_run=False, charge_sound=False,
+                               charge_unplug_sound=False, charge_full_sound=True,
+                               volume=0.65, assets=assets, beeps=False)
+        with mock.patch.object(hev.threading, "Thread"):
+            runner = hev.ActionRunner(args)
+        runner.effects.put(("full", 4))
+        runner.effects.put(None)
+        with (mock.patch.object(runner.stop, "is_set", side_effect=[False, False]),
+              mock.patch.object(hev, "stale_action", return_value=False),
+              mock.patch.object(hev, "compose_wave", return_value=Path("/full.wav")) as compose,
+              mock.patch.object(runner, "execute")):
+            runner.effect_work()
+        compose.assert_called_once_with(assets, 100, beeps=0)
+
     def test_dry_run_charger_does_not_play(self):
         args = SimpleNamespace(button="power", dry_run=True, charge_sound=True,
                                charge_unplug_sound=True, charge_full_sound=True)
@@ -1153,12 +1169,14 @@ class RuntimeSafetyTests(unittest.TestCase):
         self.assertTrue(runner.steam.empty())
 
     def test_announcements_get_warning_beeps_by_battery_state(self):
-        cases = ((20, 21, 1), (20, 20, 3), (20, 0, 3),
-                 ("off", 10, 0), (None, 15, 3), (20, 100, 2), (15, 16, 1))
-        for threshold, percent, expected in cases:
-            with self.subTest(threshold=threshold, percent=percent):
+        cases = ((20, 21, 1, True), (20, 20, 3, True), (20, 0, 3, True),
+                 ("off", 10, 0, True), (None, 15, 3, True), (20, 100, 2, True),
+                 (15, 16, 1, True), (20, 10, 0, False))
+        for threshold, percent, expected, enabled in cases:
+            with self.subTest(threshold=threshold, percent=percent, enabled=enabled):
                 args = SimpleNamespace(button="power", dry_run=False,
-                                       assets=Path("/assets/fvox"), volume=0.65)
+                                       assets=Path("/assets/fvox"), volume=0.65,
+                                       beeps=enabled)
                 if threshold is not None:
                     args.beep_threshold = threshold
                 with mock.patch.object(hev.threading, "Thread"):
@@ -1364,18 +1382,25 @@ class ThresholdTests(unittest.TestCase):
         for bad in ("0", "100", "-1", "twenty", True):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 hev.parse_beep_threshold(bad)
+        self.assertTrue(hev.parse_beeps("on"))
+        self.assertFalse(hev.parse_beeps("off"))
+        with self.assertRaises(ValueError):
+            hev.parse_beeps("sometimes")
         self.assertEqual(hev.announcement_beeps(20, 20), 3)
         self.assertEqual(hev.announcement_beeps(0, 20), 3)
         self.assertEqual(hev.announcement_beeps(21, 20), 1)
         self.assertEqual(hev.announcement_beeps(100, 20), 2)
         self.assertEqual(hev.announcement_beeps(10, None), 0)
+        self.assertEqual(hev.announcement_beeps(20, 20, False), 0)
+        self.assertEqual(hev.announcement_beeps(100, 20, False), 0)
         with self.assertRaises(ValueError):
             hev.announcement_beeps(101, 20)
 
-    def test_announce_command_applies_beep_threshold_and_reports_it(self):
+    def test_announce_command_applies_beep_settings_and_reports_them(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             args = hev.parser().parse_args(["announce"])
             self.assertEqual(args.beep_threshold, 20)
+            self.assertTrue(args.beeps)
             output = io.StringIO()
             with mock.patch("sys.stdout", output):
                 self.assertEqual(hev.main(["announce", "--dry-run", "--percent", "20"]), 0)
@@ -1393,6 +1418,16 @@ class ThresholdTests(unittest.TestCase):
               mock.patch.object(hev.subprocess, "run")):
             self.assertEqual(hev.main(["announce", "--percent", "5"]), 0)
             compose.assert_called_once_with(hev.DEFAULT_ASSETS, 5, beeps=0)
+        with (mock.patch.dict(os.environ, {"FRAME_HEV_BEEPS": "off"}, clear=True),
+              mock.patch.object(hev, "compose_wave", return_value=Path("/phrase.wav")) as compose,
+              mock.patch.object(hev.subprocess, "run")):
+            self.assertEqual(hev.main(["announce", "--percent", "20"]), 0)
+            compose.assert_called_once_with(hev.DEFAULT_ASSETS, 20, beeps=0)
+        with (mock.patch.dict(os.environ, {}, clear=True),
+              mock.patch.object(hev, "compose_wave", return_value=Path("/phrase.wav")) as compose,
+              mock.patch.object(hev.subprocess, "run")):
+            self.assertEqual(hev.main(["announce", "--beeps", "off", "--percent", "100"]), 0)
+            compose.assert_called_once_with(hev.DEFAULT_ASSETS, 100, beeps=0)
 
     def test_levels_stay_silent_until_crossed_and_fire_once(self):
         watcher = hev.ThresholdWatcher((20, 10, 5))
@@ -1478,12 +1513,15 @@ class ThresholdTests(unittest.TestCase):
     def test_settings_validation_matches_what_the_service_accepts(self):
         good = ("FRAME_HEV_BUTTON=power\nFRAME_HEV_VOLUME=0.65\n"
                 "FRAME_HEV_DOUBLE_TAP_MS=350\nFRAME_HEV_THRESHOLDS=20,10,5\n"
-                "FRAME_HEV_THRESHOLD_POLL=120\nFRAME_HEV_BEEP_THRESHOLD=20\n")
+                "FRAME_HEV_THRESHOLD_POLL=120\nFRAME_HEV_BEEPS=on\n"
+                "FRAME_HEV_BEEP_THRESHOLD=20\n")
         self.assertIsNone(hev.settings_problem(good))
         self.assertIsNone(hev.settings_problem("# nothing but a comment\n"))
         self.assertIsNone(hev.settings_problem("FRAME_HEV_BATTERY_SOURCE=lowest\n"))
+        self.assertIsNone(hev.settings_problem("FRAME_HEV_BEEPS=off\n"))
         self.assertIsNone(hev.settings_problem("FRAME_HEV_BEEP_THRESHOLD=off\n"))
         for bad, expected in (("FRAME_HEV_THRESHOLDS=100\n", "1-99"),
+                              ("FRAME_HEV_BEEPS=sometimes\n", "on or off"),
                               ("FRAME_HEV_BEEP_THRESHOLD=0\n", "1-99"),
                               ("FRAME_HEV_BEEP_THRESHOLD=often\n", "whole percentage"),
                               ("FRAME_HEV_VOLUME=1.5\n", "FRAME_HEV_VOLUME"),

@@ -401,14 +401,34 @@ class Panel(Gtk.Window):
         row("Volume", scale, volume_label)
 
         try:
+            configured_beeps = frame_hev.parse_beeps(
+                values.get("FRAME_HEV_BEEPS", frame_hev.DEFAULT_BEEPS))
+        except ValueError:
+            configured_beeps = True
+        try:
             configured_beep = frame_hev.parse_beep_threshold(
                 values.get("FRAME_HEV_BEEP_THRESHOLD", frame_hev.DEFAULT_BEEP_THRESHOLD))
         except ValueError:
             configured_beep = frame_hev.parse_beep_threshold(frame_hev.DEFAULT_BEEP_THRESHOLD)
-        beep = Gtk.SpinButton.new_with_range(0, 99, 1)
-        beep.set_value(configured_beep or 0)
-        beep.set_tooltip_text("Use three warning beeps at or below this level; full charge gets two, other announcements one. 0 disables all beeps")
+        if configured_beep is None:
+            configured_beeps = False
+            configured_beep = frame_hev.parse_beep_threshold(frame_hev.DEFAULT_BEEP_THRESHOLD)
+        beeps = Gtk.Switch()
+        beeps.set_valign(Gtk.Align.CENTER)
+        beeps.set_active(configured_beeps)
+        beeps.set_tooltip_text("Play one warning beep for normal announcements, two at full charge, and three at low battery")
+        row("Warning beeps", beeps)
+        beep = Gtk.SpinButton.new_with_range(1, 99, 1)
+        beep.set_value(configured_beep or 20)
+        beep.set_sensitive(configured_beeps)
+        beep.set_tooltip_text("Use three warning beeps at or below this level; full charge gets two, other announcements one")
         row("Low-battery 3-beep at or below", beep, Gtk.Label(label="%"))
+
+        def toggle_beeps(_switch, active):
+            beep.set_sensitive(active)
+            return False
+
+        beeps.connect("state-set", toggle_beeps)
 
         section("Battery gauge")
         gauges = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -451,8 +471,8 @@ class Panel(Gtk.Window):
                 "FRAME_HEV_DOUBLE_TAP_MS": str(int(tap.get_value())),
                 "FRAME_HEV_THRESHOLDS": ",".join(map(str, chosen)) or "off",
                 "FRAME_HEV_THRESHOLD_POLL": poll.get_active_id() or str(current_poll),
-                "FRAME_HEV_BEEP_THRESHOLD": (str(int(beep.get_value()))
-                                             if int(beep.get_value()) else "off"),
+                "FRAME_HEV_BEEPS": "on" if beeps.get_active() else "off",
+                "FRAME_HEV_BEEP_THRESHOLD": str(int(beep.get_value())),
                 "FRAME_HEV_BATTERY_SOURCE": ("steamvr" if steam_radio.get_active() else
                                              "lowest" if lowest_radio.get_active() else "kernel"),
             }
