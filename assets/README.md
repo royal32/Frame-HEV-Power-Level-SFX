@@ -1,8 +1,8 @@
 # Original Half-Life HEV audio
 
 `manifest.json` records the original `sound/fvox/` WAV vocabulary used by the
-battery announcer, including the low-battery `fvox/beep.wav` and `_comma.wav`
-pause clips used to build the `HEV_HLTH5` three-beep warning, plus the
+battery announcer, including the `fvox/beep.wav` and `_comma.wav` clips used to
+build the one-, two-, and three-beep warning patterns, plus the
 `sound/items/suitchargeok1.wav` start cue, `sound/items/suitcharge1.wav`
 charging loop, and `sound/items/suitchargeno1.wav` charger-off cue used around
 external power.

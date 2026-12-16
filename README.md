@@ -209,7 +209,7 @@ Edit `~/.config/frame-hev/environment`, then run
 | `FRAME_HEV_BUTTON` | `power` | Use `aux` for the button above power instead |
 | `FRAME_HEV_THRESHOLDS` | `20,10,5` | Levels announced automatically while discharging, or `off` |
 | `FRAME_HEV_THRESHOLD_POLL` | `120` | Seconds between battery checks for those announcements |
-| `FRAME_HEV_BEEP_THRESHOLD` | `20` | Prepend the HEV_HLTH5 warning beeps to announcements at or below this percentage, or `off` |
+| `FRAME_HEV_BEEP_THRESHOLD` | `20` | Three warning beeps at or below this percentage; full charge gets two and other announcements one; `off` disables all beeps |
 | `FRAME_HEV_BATTERY_SOURCE` | `kernel` | `kernel` (OS gauge), `steamvr` (Steam's display), `auto`, or `lowest` |
 | `FRAME_HEV_CHARGE_SOUND` | `on` | Master switch for all charger audio; `off` disables the plug, unplug, and full-charge sounds |
 | `FRAME_HEV_CHARGE_UNPLUG_SOUND` | `on` | Play the charger-off cue when external power disconnects |
@@ -269,10 +269,12 @@ seconds between battery checks. Apply either change with
 Threshold checks read the same gauge as a manual announcement: the OS level by
 default, SteamVR's displayed percentage when it is selected.
 
-At or below `FRAME_HEV_BEEP_THRESHOLD` — 20% by default — announcements begin
-with the `HEV_HLTH5` warning pattern: three `fvox/beep.wav` beeps at 140% pitch
-with the original `_comma.wav` pauses, before the spoken level. This applies to
-both button and automatic announcements. Set it to `off` to disable the beeps.
+Every announcement begins with the original `fvox/beep.wav` warning beeps at
+140% pitch, separated by the original `_comma.wav` pauses: one beep for a
+normal button announcement, two for a full-battery announcement, and three at
+or below `FRAME_HEV_BEEP_THRESHOLD` — 20% by default. The three-beep low-battery
+pattern is the `HEV_HLTH5` warning. Set the threshold to `off` to disable all
+warning beeps.
 
 For a diagnosis, set `FRAME_HEV_DEBUG=1` in the settings and restart. Every
 poll is then logged with its reading, gauge, charging state, and armed levels;

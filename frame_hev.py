@@ -50,9 +50,9 @@ CHARGE_POLL_SECONDS = 5.0
 DEFAULT_THRESHOLDS = "20,10,5"
 DEFAULT_THRESHOLD_POLL = 120.0
 DEFAULT_BEEP_THRESHOLD = "20"
-# HEV_HLTH5: fvox/(p140) beep, beep, beep, ... — commas play _comma pauses.
-LOW_BATTERY_BEEP = ("beep", "_comma", "beep", "_comma", "beep", "_comma")
-LOW_BATTERY_BEEP_PITCH = 1.4
+# HEV warning beeps: fvox/(p140) beep, ... — commas play _comma pauses.
+BEEP_ASSETS = ("beep", "_comma")
+BEEP_PITCH = 1.4
 # Which gauge every announcement follows. The kernel/UPower percentage is the
 # one the headset shuts down on; SteamVR's runs a few points higher (50 vs 46
 # observed), which made low-battery warnings late.
@@ -186,9 +186,17 @@ def parse_beep_threshold(value):
     return level
 
 
-def should_beep(percent, threshold):
-    """Return whether an announcement at ``percent`` gets the low-battery beep."""
-    return threshold is not None and 0 <= percent <= threshold
+def announcement_beeps(percent, threshold):
+    """Return the warning beep count: 3 low, 2 full, 1 normal, 0 disabled."""
+    if threshold is None:
+        return 0
+    if not 0 <= percent <= 100:
+        raise ValueError("battery percentage must be between 0 and 100")
+    if percent <= threshold:
+        return 3
+    if percent == 100:
+        return 2
+    return 1
 
 
 def parse_switch(value, name, default="on"):
@@ -730,7 +738,7 @@ def resample_pcm(fmt, frames, step):
 
 
 def validate_assets(assets):
-    names = sorted({name for n in range(101) for name in phrase(n)} | set(LOW_BATTERY_BEEP))
+    names = sorted({name for n in range(101) for name in phrase(n)} | set(BEEP_ASSETS))
     common = None
     for name in names:
         fmt, _ = read_pcm(Path(assets) / (name + ".wav"))
@@ -740,11 +748,13 @@ def validate_assets(assets):
     return {"count": len(names), "channels": common[0], "sample_width": common[1], "sample_rate": common[2]}
 
 
-def compose_wave(assets, percent, cache=None, *, beep=False):
+def compose_wave(assets, percent, cache=None, *, beeps=0):
+    if beeps not in (0, 1, 2, 3):
+        raise ValueError("beep count must be between 0 and 3")
     assets = Path(assets)
     parts, source_common, output_fmt, digest = [], None, None, hashlib.sha256()
     words = phrase(percent)
-    names = (list(LOW_BATTERY_BEEP) if beep else []) + words
+    names = list(BEEP_ASSETS * beeps) + words
     prefix_count = len(names) - len(words)
     chunks = []
     for name in names:
@@ -756,13 +766,13 @@ def compose_wave(assets, percent, cache=None, *, beep=False):
         fmt, frames = s16_pcm(fmt, frames)
         output_fmt = fmt
         chunks.append(frames)
-    if beep:
+    if beeps:
         fmt, frames = resample_pcm(output_fmt, b"".join(chunks[:prefix_count]),
-                                   LOW_BATTERY_BEEP_PITCH)
+                                   BEEP_PITCH)
         output_fmt = fmt
         parts.append(frames)
-        digest.update(b"hev-hlth5-beep" + repr(LOW_BATTERY_BEEP_PITCH).encode()
-                      + repr(fmt).encode() + frames)
+        digest.update(b"hev-hlth5-beeps" + str(beeps).encode()
+                      + repr(BEEP_PITCH).encode() + repr(fmt).encode() + frames)
     for name, frames in zip(words, chunks[prefix_count:]):
         parts.append(frames)
         digest.update(name.encode() + repr(output_fmt).encode() + frames)
@@ -1389,11 +1399,10 @@ class ActionRunner:
                 if action == "announce":
                     source, percent = read_battery()
                     label = source if isinstance(source, str) else "kernel"
-                    beep = should_beep(percent, self.beep_threshold)
-                    LOG.info("gesture=%s action=announce percent=%s source=%s phrase=%s beep=%s",
-                             gesture, percent, label, " ".join(phrase(percent)),
-                             "on" if beep else "off")
-                    path = compose_wave(self.args.assets, percent, beep=beep)
+                    beeps = announcement_beeps(percent, self.beep_threshold)
+                    LOG.info("gesture=%s action=announce percent=%s source=%s phrase=%s beeps=%s",
+                             gesture, percent, label, " ".join(phrase(percent)), beeps)
+                    path = compose_wave(self.args.assets, percent, beeps=beeps)
                     self.execute(["pw-play", f"--volume={self.args.volume}", str(path)], 30, marker)
                 else:
                     steam_action = STEAM_ACTIONS[action]
@@ -1524,7 +1533,9 @@ class ActionRunner:
                                                                  DEFAULT_ASSETS)))
                     path = s16_wave(source)
                 elif kind == "full":
-                    path = compose_wave(getattr(self.args, "assets", DEFAULT_ASSETS), 100)
+                    beeps = announcement_beeps(100, self.beep_threshold)
+                    path = compose_wave(getattr(self.args, "assets", DEFAULT_ASSETS), 100,
+                                        beeps=beeps)
                 else:
                     raise ValueError(f"unknown charger event: {kind}")
                 LOG.info("charger: playing %s sound", kind)
@@ -2012,13 +2023,13 @@ def main(argv=None):
         else:
             percent = args.percent if args.percent is not None else read_battery()[1]
             words = phrase(percent)
-            beep = should_beep(percent, args.beep_threshold)
-            LOG.info("action=announce percent=%s phrase=%s beep=%s",
-                     percent, " ".join(words), "on" if beep else "off")
+            beeps = announcement_beeps(percent, args.beep_threshold)
+            LOG.info("action=announce percent=%s phrase=%s beeps=%s",
+                     percent, " ".join(words), beeps)
             if args.dry_run:
-                print(json.dumps({"percent": percent, "phrase": words, "beep": beep}))
+                print(json.dumps({"percent": percent, "phrase": words, "beeps": beeps}))
             else:
-                path = compose_wave(args.assets, percent, beep=beep)
+                path = compose_wave(args.assets, percent, beeps=beeps)
                 subprocess.run(["pw-play", f"--volume={args.volume}", str(path)], check=True, timeout=30)
         return 0
     except (OSError, ValueError, RuntimeError, wave.Error, subprocess.SubprocessError) as error:
