@@ -401,7 +401,7 @@ class SteamVRBatteryTests(unittest.TestCase):
 
 class AudioTests(unittest.TestCase):
     def assets(self, root):
-        names = sorted({name for n in range(101) for name in hev.phrase(n)})
+        names = sorted({name for n in range(101) for name in hev.phrase(n)} | {hev.BEEP_ASSET})
         samples = {}
         for i, name in enumerate(names, 1):
             samples[name] = bytes([i, 0]) * 10
@@ -439,10 +439,26 @@ class AudioTests(unittest.TestCase):
         self.assertEqual(hev.s16_pcm((1, 2, 8000), original),
                          ((1, 2, 8000), original))
 
+    def test_beep_is_prepended_only_when_requested_and_validated(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            samples = self.assets(root)
+            plain = hev.compose_wave(root, 20, root / "cache")
+            with_beep = hev.compose_wave(root, 20, root / "cache", beep=True)
+            self.assertNotEqual(plain, with_beep)
+            fmt, frames = hev.read_pcm(with_beep)
+            self.assertEqual(fmt, (1, 2, 22050))
+            self.assertEqual(frames, samples[hev.BEEP_ASSET]
+                             + b"".join(samples[name] for name in hev.phrase(20)))
+            (root / (hev.BEEP_ASSET + ".wav")).unlink()
+            with self.assertRaises(OSError):
+                hev.validate_assets(root)
+
     def test_eight_bit_assets_are_played_as_signed_sixteen_bit(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            names = sorted({name for n in range(101) for name in hev.phrase(n)})
+            names = sorted({name for n in range(101) for name in hev.phrase(n)}
+                           | {hev.BEEP_ASSET})
             raw = {}
             for i, name in enumerate(names, 1):
                 raw[name] = bytes([0, 128, 255, i]) * 4
@@ -1117,6 +1133,32 @@ class RuntimeSafetyTests(unittest.TestCase):
         self.assertEqual(runner.audio.get_nowait(), ("threshold", "announce", 13))
         self.assertTrue(runner.steam.empty())
 
+    def test_low_battery_announcements_get_beep_at_or_below_threshold(self):
+        cases = ((20, 21, False), (20, 20, True), (20, 0, True),
+                 ("off", 10, False), (None, 15, True))
+        for threshold, percent, expected in cases:
+            with self.subTest(threshold=threshold, percent=percent):
+                args = SimpleNamespace(button="power", dry_run=False,
+                                       assets=Path("/assets/fvox"), volume=0.65)
+                if threshold is not None:
+                    args.beep_threshold = threshold
+                with mock.patch.object(hev.threading, "Thread"):
+                    runner = hev.ActionRunner(args)
+                runner.audio.put(("single", "announce", 0))
+                with (mock.patch.object(runner.stop, "is_set", side_effect=[False, True]),
+                      mock.patch.object(hev, "stale_action", return_value=False),
+                      mock.patch.object(hev, "preparing_for_sleep", return_value=False),
+                      mock.patch.object(hev, "read_battery", return_value=("test", percent)),
+                      mock.patch.object(hev, "compose_wave",
+                                        return_value=Path("/phrase.wav")) as compose,
+                      mock.patch.object(runner, "execute") as execute,
+                      self.assertLogs("frame-hev", level="INFO")):
+                    runner.work(runner.audio)
+                compose.assert_called_once_with(args.assets, percent, beep=expected)
+                execute.assert_called_once_with(
+                    ["pw-play", "--volume=0.65", "/phrase.wav"], 30, 0)
+                self.assertEqual(runner.audio.unfinished_tasks, 0)
+
     def test_parser_reads_bindings_from_environment_and_uses_defaults(self):
         with mock.patch.dict(hev.os.environ, {}, clear=True):
             defaults = hev.parser().parse_args(["run"])
@@ -1294,6 +1336,42 @@ class ThresholdTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 hev.parse_thresholds(bad)
 
+    def test_beep_threshold_parsing_and_announcement_selection(self):
+        self.assertEqual(hev.parse_beep_threshold("20"), 20)
+        self.assertEqual(hev.parse_beep_threshold(" 5 "), 5)
+        self.assertEqual(hev.parse_beep_threshold(35), 35)
+        for disabled in ("", "off", "none", "disabled", None):
+            self.assertIsNone(hev.parse_beep_threshold(disabled))
+        for bad in ("0", "100", "-1", "twenty", True):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                hev.parse_beep_threshold(bad)
+        self.assertTrue(hev.should_beep(20, 20))
+        self.assertTrue(hev.should_beep(0, 20))
+        self.assertFalse(hev.should_beep(21, 20))
+        self.assertFalse(hev.should_beep(10, None))
+
+    def test_announce_command_applies_beep_threshold_and_reports_it(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            args = hev.parser().parse_args(["announce"])
+            self.assertEqual(args.beep_threshold, 20)
+            output = io.StringIO()
+            with mock.patch("sys.stdout", output):
+                self.assertEqual(hev.main(["announce", "--dry-run", "--percent", "20"]), 0)
+            self.assertEqual(json.loads(output.getvalue()),
+                             {"percent": 20, "phrase": hev.phrase(20), "beep": True})
+        with (mock.patch.dict(os.environ, {"FRAME_HEV_BEEP_THRESHOLD": "15"}, clear=True),
+              mock.patch.object(hev, "compose_wave", return_value=Path("/phrase.wav")) as compose,
+              mock.patch.object(hev.subprocess, "run") as run):
+            self.assertEqual(hev.main(["announce", "--percent", "16"]), 0)
+            compose.assert_called_once_with(hev.DEFAULT_ASSETS, 16, beep=False)
+            run.assert_called_once_with(["pw-play", "--volume=0.65", "/phrase.wav"],
+                                        check=True, timeout=30)
+        with (mock.patch.dict(os.environ, {"FRAME_HEV_BEEP_THRESHOLD": "off"}, clear=True),
+              mock.patch.object(hev, "compose_wave", return_value=Path("/phrase.wav")) as compose,
+              mock.patch.object(hev.subprocess, "run")):
+            self.assertEqual(hev.main(["announce", "--percent", "5"]), 0)
+            compose.assert_called_once_with(hev.DEFAULT_ASSETS, 5, beep=False)
+
     def test_levels_stay_silent_until_crossed_and_fire_once(self):
         watcher = hev.ThresholdWatcher((20, 10, 5))
         self.assertIsNone(watcher.update(25))
@@ -1378,11 +1456,14 @@ class ThresholdTests(unittest.TestCase):
     def test_settings_validation_matches_what_the_service_accepts(self):
         good = ("FRAME_HEV_BUTTON=power\nFRAME_HEV_VOLUME=0.65\n"
                 "FRAME_HEV_DOUBLE_TAP_MS=350\nFRAME_HEV_THRESHOLDS=20,10,5\n"
-                "FRAME_HEV_THRESHOLD_POLL=120\n")
+                "FRAME_HEV_THRESHOLD_POLL=120\nFRAME_HEV_BEEP_THRESHOLD=20\n")
         self.assertIsNone(hev.settings_problem(good))
         self.assertIsNone(hev.settings_problem("# nothing but a comment\n"))
         self.assertIsNone(hev.settings_problem("FRAME_HEV_BATTERY_SOURCE=lowest\n"))
+        self.assertIsNone(hev.settings_problem("FRAME_HEV_BEEP_THRESHOLD=off\n"))
         for bad, expected in (("FRAME_HEV_THRESHOLDS=100\n", "1-99"),
+                              ("FRAME_HEV_BEEP_THRESHOLD=0\n", "1-99"),
+                              ("FRAME_HEV_BEEP_THRESHOLD=often\n", "whole percentage"),
                               ("FRAME_HEV_VOLUME=1.5\n", "FRAME_HEV_VOLUME"),
                               ("FRAME_HEV_THRESHOLD_POLL=2\n", "at least 5"),
                               ("FRAME_HEV_BUTTON=volume\n", "power or aux"),

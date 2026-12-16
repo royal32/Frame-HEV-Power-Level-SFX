@@ -400,6 +400,16 @@ class Panel(Gtk.Window):
         scale.connect("value-changed", lambda widget: volume_label.set_text(f"{int(widget.get_value())}%"))
         row("Volume", scale, volume_label)
 
+        try:
+            configured_beep = frame_hev.parse_beep_threshold(
+                values.get("FRAME_HEV_BEEP_THRESHOLD", frame_hev.DEFAULT_BEEP_THRESHOLD))
+        except ValueError:
+            configured_beep = frame_hev.parse_beep_threshold(frame_hev.DEFAULT_BEEP_THRESHOLD)
+        beep = Gtk.SpinButton.new_with_range(0, 99, 1)
+        beep.set_value(configured_beep or 0)
+        beep.set_tooltip_text("Prepend the HEV beep to announcements at or below this level; 0 turns it off")
+        row("Low-battery beep at or below", beep, Gtk.Label(label="%"))
+
         section("Battery gauge")
         gauges = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         kernel_radio = Gtk.RadioButton.new_with_label(None, "OS gauge — matches the level the headset shuts down at")
@@ -441,6 +451,8 @@ class Panel(Gtk.Window):
                 "FRAME_HEV_DOUBLE_TAP_MS": str(int(tap.get_value())),
                 "FRAME_HEV_THRESHOLDS": ",".join(map(str, chosen)) or "off",
                 "FRAME_HEV_THRESHOLD_POLL": poll.get_active_id() or str(current_poll),
+                "FRAME_HEV_BEEP_THRESHOLD": (str(int(beep.get_value()))
+                                             if int(beep.get_value()) else "off"),
                 "FRAME_HEV_BATTERY_SOURCE": ("steamvr" if steam_radio.get_active() else
                                              "lowest" if lowest_radio.get_active() else "kernel"),
             }

@@ -23,6 +23,16 @@
       "sha256": "6c89029253087edac65f66f3df06bf7c7fbebe39e4d076214b847693cb0c554e"
     },
     {
+      "path": "fvox/beep.wav",
+      "url": "https://hl1sfx.com/download/fvox/beep.wav",
+      "bytes": 2520,
+      "channels": 1,
+      "sample_width_bytes": 1,
+      "sample_rate_hz": 11025,
+      "frames": 2387,
+      "sha256": "5e4647687a44eef31ec1ee75949cb929fc170d077afde946437e682f7a107e79"
+    },
+    {
       "path": "fvox/percent.wav",
       "url": "https://hl1sfx.com/download/fvox/percent.wav",
       "bytes": 8534,
