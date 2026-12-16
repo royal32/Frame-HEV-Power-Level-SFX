@@ -407,7 +407,7 @@ class Panel(Gtk.Window):
             configured_beep = frame_hev.parse_beep_threshold(frame_hev.DEFAULT_BEEP_THRESHOLD)
         beep = Gtk.SpinButton.new_with_range(0, 99, 1)
         beep.set_value(configured_beep or 0)
-        beep.set_tooltip_text("Prepend the HEV beep to announcements at or below this level; 0 turns it off")
+        beep.set_tooltip_text("Prepend the HEV_HLTH5 warning beeps to announcements at or below this level; 0 turns them off")
         row("Low-battery beep at or below", beep, Gtk.Label(label="%"))
 
         section("Battery gauge")

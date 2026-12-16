@@ -401,7 +401,8 @@ class SteamVRBatteryTests(unittest.TestCase):
 
 class AudioTests(unittest.TestCase):
     def assets(self, root):
-        names = sorted({name for n in range(101) for name in hev.phrase(n)} | {hev.BEEP_ASSET})
+        names = sorted({name for n in range(101) for name in hev.phrase(n)}
+                       | set(hev.LOW_BATTERY_BEEP))
         samples = {}
         for i, name in enumerate(names, 1):
             samples[name] = bytes([i, 0]) * 10
@@ -439,7 +440,17 @@ class AudioTests(unittest.TestCase):
         self.assertEqual(hev.s16_pcm((1, 2, 8000), original),
                          ((1, 2, 8000), original))
 
-    def test_beep_is_prepended_only_when_requested_and_validated(self):
+    def test_resample_pcm_interpolates_at_pitch_step(self):
+        fmt = (1, 2, 8000)
+        _, frames = hev.resample_pcm(fmt, struct.pack("<4h", 0, 100, 200, 300), 1.5)
+        self.assertEqual(struct.unpack("<3h", frames), (0, 150, 300))
+        _, frames = hev.resample_pcm(fmt, struct.pack("<6h", 0, 100, 200, 300, 400, 500), 2.0)
+        self.assertEqual(struct.unpack("<3h", frames), (0, 200, 400))
+
+    def test_hev_hlth5_beep_is_prepended_only_when_requested_and_validated(self):
+        self.assertEqual(hev.LOW_BATTERY_BEEP,
+                         ("beep", "_comma", "beep", "_comma", "beep", "_comma"))
+        self.assertEqual(hev.LOW_BATTERY_BEEP_PITCH, 1.4)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             samples = self.assets(root)
@@ -448,9 +459,12 @@ class AudioTests(unittest.TestCase):
             self.assertNotEqual(plain, with_beep)
             fmt, frames = hev.read_pcm(with_beep)
             self.assertEqual(fmt, (1, 2, 22050))
-            self.assertEqual(frames, samples[hev.BEEP_ASSET]
+            expected_beep = hev.resample_pcm(
+                fmt, b"".join(samples[name] for name in hev.LOW_BATTERY_BEEP),
+                hev.LOW_BATTERY_BEEP_PITCH)[1]
+            self.assertEqual(frames, expected_beep
                              + b"".join(samples[name] for name in hev.phrase(20)))
-            (root / (hev.BEEP_ASSET + ".wav")).unlink()
+            (root / "_comma.wav").unlink()
             with self.assertRaises(OSError):
                 hev.validate_assets(root)
 
@@ -458,7 +472,7 @@ class AudioTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             names = sorted({name for n in range(101) for name in hev.phrase(n)}
-                           | {hev.BEEP_ASSET})
+                           | set(hev.LOW_BATTERY_BEEP))
             raw = {}
             for i, name in enumerate(names, 1):
                 raw[name] = bytes([0, 128, 255, i]) * 4

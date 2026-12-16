@@ -50,7 +50,9 @@ CHARGE_POLL_SECONDS = 5.0
 DEFAULT_THRESHOLDS = "20,10,5"
 DEFAULT_THRESHOLD_POLL = 120.0
 DEFAULT_BEEP_THRESHOLD = "20"
-BEEP_ASSET = "beep"
+# HEV_HLTH5: fvox/(p140) beep, beep, beep, ... — commas play _comma pauses.
+LOW_BATTERY_BEEP = ("beep", "_comma", "beep", "_comma", "beep", "_comma")
+LOW_BATTERY_BEEP_PITCH = 1.4
 # Which gauge every announcement follows. The kernel/UPower percentage is the
 # one the headset shuts down on; SteamVR's runs a few points higher (50 vs 46
 # observed), which made low-battery warnings late.
@@ -694,8 +696,41 @@ def scale_pcm(frames, width, gain):
     raise ValueError(f"unsupported PCM sample width: {width}")
 
 
+def resample_pcm(fmt, frames, step):
+    """Resample signed 16-bit PCM at ``step`` input frames per output frame."""
+    channels, width, rate = fmt
+    if step == 1.0:
+        return fmt, frames
+    if width != 2:
+        raise ValueError(f"unsupported PCM sample width for resampling: {width}")
+    if step <= 0:
+        raise ValueError("resampling step must be positive")
+    samples = array.array("h")
+    samples.frombytes(frames)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    input_frames = len(samples) // channels
+    if input_frames == 0:
+        return fmt, b""
+    count = max(1, int(round(input_frames / step)))
+    output = array.array("h")
+    for index in range(count):
+        position = index * step
+        base = min(int(position), input_frames - 1)
+        following = min(base + 1, input_frames - 1)
+        fraction = position - int(position)
+        for channel in range(channels):
+            start = samples[base * channels + channel]
+            end = samples[following * channels + channel]
+            value = start + (end - start) * fraction
+            output.append(max(-32768, min(32767, int(round(value)))))
+    if sys.byteorder != "little":
+        output.byteswap()
+    return fmt, output.tobytes()
+
+
 def validate_assets(assets):
-    names = sorted({name for n in range(101) for name in phrase(n)} | {BEEP_ASSET})
+    names = sorted({name for n in range(101) for name in phrase(n)} | set(LOW_BATTERY_BEEP))
     common = None
     for name in names:
         fmt, _ = read_pcm(Path(assets) / (name + ".wav"))
@@ -708,7 +743,10 @@ def validate_assets(assets):
 def compose_wave(assets, percent, cache=None, *, beep=False):
     assets = Path(assets)
     parts, source_common, output_fmt, digest = [], None, None, hashlib.sha256()
-    names = ([BEEP_ASSET] if beep else []) + phrase(percent)
+    words = phrase(percent)
+    names = (list(LOW_BATTERY_BEEP) if beep else []) + words
+    prefix_count = len(names) - len(words)
+    chunks = []
     for name in names:
         path = assets / (name + ".wav")
         fmt, frames = read_pcm(path)
@@ -717,8 +755,17 @@ def compose_wave(assets, percent, cache=None, *, beep=False):
         source_common = fmt
         fmt, frames = s16_pcm(fmt, frames)
         output_fmt = fmt
+        chunks.append(frames)
+    if beep:
+        fmt, frames = resample_pcm(output_fmt, b"".join(chunks[:prefix_count]),
+                                   LOW_BATTERY_BEEP_PITCH)
+        output_fmt = fmt
         parts.append(frames)
-        digest.update(name.encode() + repr(fmt).encode() + frames)
+        digest.update(b"hev-hlth5-beep" + repr(LOW_BATTERY_BEEP_PITCH).encode()
+                      + repr(fmt).encode() + frames)
+    for name, frames in zip(words, chunks[prefix_count:]):
+        parts.append(frames)
+        digest.update(name.encode() + repr(output_fmt).encode() + frames)
     cache = Path(cache) if cache else Path.home() / ".cache/frame-hev"
     cache.mkdir(parents=True, exist_ok=True)
     output = cache / f"{percent}-{digest.hexdigest()[:24]}.wav"

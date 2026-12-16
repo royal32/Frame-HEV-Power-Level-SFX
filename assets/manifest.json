@@ -33,6 +33,16 @@
       "sha256": "5e4647687a44eef31ec1ee75949cb929fc170d077afde946437e682f7a107e79"
     },
     {
+      "path": "fvox/_comma.wav",
+      "url": "https://hl1sfx.com/download/fvox/_comma.wav",
+      "bytes": 2870,
+      "channels": 1,
+      "sample_width_bytes": 1,
+      "sample_rate_hz": 11025,
+      "frames": 2744,
+      "sha256": "0ffbcdb3466691fbc1043c69abe50434df646f997c52856a509de43cae501eee"
+    },
+    {
       "path": "fvox/percent.wav",
       "url": "https://hl1sfx.com/download/fvox/percent.wav",
       "bytes": 8534,
