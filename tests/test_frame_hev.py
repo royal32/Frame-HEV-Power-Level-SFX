@@ -431,6 +431,45 @@ class AudioTests(unittest.TestCase):
                 self.assertEqual(frames, b"".join(samples[n] for n in hev.phrase(percent)))
                 self.assertEqual(output, hev.compose_wave(root, percent, root / "cache"))
 
+    def test_s16_pcm_expands_unsigned_eight_bit_to_signed_sixteen_bit(self):
+        fmt, frames = hev.s16_pcm((1, 1, 8000), b"\x00\x80\xff")
+        self.assertEqual(fmt, (1, 2, 8000))
+        self.assertEqual(struct.unpack("<hhh", frames), (-32768, 0, 32512))
+        original = struct.pack("<hh", 1234, -1234)
+        self.assertEqual(hev.s16_pcm((1, 2, 8000), original),
+                         ((1, 2, 8000), original))
+
+    def test_eight_bit_assets_are_played_as_signed_sixteen_bit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            names = sorted({name for n in range(101) for name in hev.phrase(n)})
+            raw = {}
+            for i, name in enumerate(names, 1):
+                raw[name] = bytes([0, 128, 255, i]) * 4
+                with wave.open(str(root / (name + ".wav")), "wb") as target:
+                    target.setparams((1, 1, 11025, 0, "NONE", "not compressed"))
+                    target.writeframes(raw[name])
+            self.assertEqual(hev.validate_assets(root)["sample_width"], 1)
+            output = hev.compose_wave(root, 25, root / "cache")
+            fmt, frames = hev.read_pcm(output)
+            self.assertEqual(fmt, (1, 2, 11025))
+            expected = b"".join(hev.s16_pcm((1, 1, 11025), raw[name])[1]
+                                for name in hev.phrase(25))
+            self.assertEqual(frames, expected)
+
+    def test_s16_wave_converts_standalone_clip_once(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "off.wav"
+            with wave.open(str(source), "wb") as target:
+                target.setparams((1, 1, 11025, 0, "NONE", "not compressed"))
+                target.writeframes(b"\x00\x80\xff")
+            first = hev.s16_wave(source, root / "cache")
+            fmt, frames = hev.read_pcm(first)
+            self.assertEqual(fmt, (1, 2, 11025))
+            self.assertEqual(struct.unpack("<hhh", frames), (-32768, 0, 32512))
+            self.assertEqual(first, hev.s16_wave(source, root / "cache"))
+
     def test_mismatched_assets_rejected_and_content_changes_invalidate_cache(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -542,14 +581,15 @@ class ChargerTests(unittest.TestCase):
             before = set(root.iterdir())
             fmt, chunks = hev.charge_audio(loop, 1000, 1000, start_source=start)
             output = b"".join(chunks)
-            self.assertEqual(fmt, (1, 1, 8000))
-            self.assertEqual(len(output), 9000)
-            self.assertEqual(output[0], 200)
-            self.assertEqual(output[999], 200)
-            self.assertEqual(output[1000], 200)
-            self.assertEqual(output[2999], 172)
-            self.assertEqual(output[3000], 100)
-            self.assertEqual(output[8999], 128)
+            self.assertEqual(fmt, (1, 2, 8000))
+            self.assertEqual(len(output), 18000)
+            samples = struct.unpack("<9000h", output)
+            self.assertEqual(samples[0], 18432)
+            self.assertEqual(samples[999], 18432)
+            self.assertEqual(samples[1000], 18432)
+            self.assertEqual(samples[2999], 11264)
+            self.assertEqual(samples[3000], -7168)
+            self.assertEqual(samples[8999], 0)
             self.assertEqual(set(root.iterdir()), before)
 
     def test_zero_fade_keeps_the_hum_until_the_loop_ends(self):
@@ -557,11 +597,12 @@ class ChargerTests(unittest.TestCase):
             root = Path(temporary)
             loop = self.source(root, frames=3000, value=100)
             start = self.source(root, name="suitchargeok1.wav", frames=3000, value=200)
-            _, chunks = hev.charge_audio(loop, 500, 0, start_source=start)
+            fmt, chunks = hev.charge_audio(loop, 500, 0, start_source=start)
             output = b"".join(chunks)
-            self.assertEqual(len(output), 5000)
-            self.assertEqual(output[3000], 100)
-            self.assertEqual(output[-1], 100)
+            self.assertEqual(fmt, (1, 2, 8000))
+            samples = struct.unpack("<5000h", output)
+            self.assertEqual(samples[3000], -7168)
+            self.assertEqual(samples[-1], -7168)
 
     def test_start_cue_requires_matching_pcm_format(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -640,16 +681,16 @@ class ChargerTests(unittest.TestCase):
         runner.charge.task_done()
 
         runner.charge.put(("plug", 7))
-        chunks = iter([b"\x80"])
+        chunks = iter([b"\x80\x00"])
         with (mock.patch.object(runner.stop, "is_set", side_effect=[False, False, True]),
               mock.patch.object(hev, "stale_action", return_value=False),
-              mock.patch.object(hev, "charge_audio", return_value=((1, 1, 8000), chunks)),
+              mock.patch.object(hev, "charge_audio", return_value=((1, 2, 8000), chunks)),
               mock.patch.object(runner, "play_stream") as play):
             runner.charge_work()
         command, streamed, timeout, marker = play.call_args.args
         self.assertEqual(command[:2], ["pw-play", "--raw"])
-        self.assertIn("--format=u8", command)
-        self.assertEqual(list(streamed), [b"\x80"])
+        self.assertIn("--format=s16", command)
+        self.assertEqual(list(streamed), [b"\x80\x00"])
         self.assertGreaterEqual(timeout, 30)
         self.assertEqual(marker, 7)
         self.assertIs(play.call_args.kwargs["cancel"], runner.charge_cancel)
@@ -780,10 +821,10 @@ class ChargerTests(unittest.TestCase):
             self.assertTrue(runner.charge_active)
             self.assertEqual(next(streamed), b"hum1")
             runner.charge_unplug.set()
-            self.assertEqual(list(streamed), [b"\x0d\x2a"])
+            self.assertEqual(list(streamed), [struct.pack("<hh", -29491, -22118)])
 
         with (mock.patch.object(hev, "charge_audio",
-                                return_value=((1, 1, 8000), hum_chunks)),
+                                return_value=((1, 2, 8000), hum_chunks)),
               mock.patch.object(hev, "read_pcm",
                                 return_value=((1, 1, 8000), b"\x40\x50")),
               mock.patch.object(runner, "play_stream", side_effect=play) as playback):
@@ -791,7 +832,7 @@ class ChargerTests(unittest.TestCase):
         self.assertFalse(runner.charge_active)
         command = playback.call_args.args[0]
         self.assertEqual(command[:2], ["pw-play", "--raw"])
-        self.assertIn("--format=u8", command)
+        self.assertIn("--format=s16", command)
         self.assertEqual(playback.call_args.kwargs["start_delay"], hev.CHARGE_START_DELAY)
 
     def test_prime_session_stays_idle_until_the_off_cue(self):
@@ -813,11 +854,11 @@ class ChargerTests(unittest.TestCase):
             self.assertTrue(runner.charge_active)
             timer = hev.threading.Thread(target=unplug)
             timer.start()
-            self.assertEqual(list(streamed), [b"\x0d\x2a"])
+            self.assertEqual(list(streamed), [struct.pack("<hh", -29491, -22118)])
             timer.join()
 
         with (mock.patch.object(hev, "charge_audio",
-                                return_value=((1, 1, 8000), iter([]))),
+                                return_value=((1, 2, 8000), iter([]))),
               mock.patch.object(hev, "read_pcm",
                                 return_value=((1, 1, 8000), b"\x40\x50")),
               mock.patch.object(runner, "play_stream", side_effect=play) as playback):
@@ -845,13 +886,15 @@ class ChargerTests(unittest.TestCase):
         runner.effects.put(None)
         with (mock.patch.object(runner.stop, "is_set", side_effect=[False, False, False]),
               mock.patch.object(hev, "stale_action", return_value=False),
+              mock.patch.object(hev, "s16_wave", return_value=Path("/off16.wav")) as convert,
               mock.patch.object(hev, "compose_wave", return_value=Path("/full.wav")) as compose,
               mock.patch.object(runner, "execute") as execute):
             runner.effect_work()
         self.assertEqual(execute.call_args_list, [
-            mock.call(["pw-play", "--volume=0.65", "/off.wav"], 30, 1),
+            mock.call(["pw-play", "--volume=0.65", "/off16.wav"], 30, 1),
             mock.call(["pw-play", "--volume=0.65", "/full.wav"], 30, 2),
         ])
+        convert.assert_called_once_with(Path("/off.wav"))
         compose.assert_called_once_with(assets, 100)
         self.assertEqual(runner.effects.unfinished_tasks, 0)
 

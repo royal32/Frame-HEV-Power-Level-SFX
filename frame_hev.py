@@ -617,6 +617,25 @@ def read_pcm(path):
         return fmt, frames
 
 
+def s16_pcm(fmt, frames):
+    """Return signed 16-bit PCM for playback while leaving 16-bit input alone.
+
+    PipeWire 1.6.8's pw-play u8 decoder treats its zero-filled EOF padding as
+    full-scale negative DC, which makes a loud pop at the end of every 8-bit
+    stream.  Signed 16-bit padding is silence, so HEV playback normalizes 8-bit
+    FVox assets at runtime while their original files stay untouched.
+    """
+    channels, width, rate = fmt
+    if width == 2:
+        return fmt, frames
+    if width != 1:
+        raise ValueError(f"unsupported PCM sample width: {width}")
+    samples = array.array("h", ((sample - 128) << 8 for sample in frames))
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return (channels, 2, rate), samples.tobytes()
+
+
 def scale_pcm(frames, width, gain):
     """Apply a gain to raw PCM while clamping instead of wrapping."""
     if gain == 1.0:
@@ -650,13 +669,15 @@ def validate_assets(assets):
 
 def compose_wave(assets, percent, cache=None):
     assets = Path(assets)
-    parts, common, digest = [], None, hashlib.sha256()
+    parts, source_common, output_fmt, digest = [], None, None, hashlib.sha256()
     for name in phrase(percent):
         path = assets / (name + ".wav")
         fmt, frames = read_pcm(path)
-        if common is not None and fmt != common:
+        if source_common is not None and fmt != source_common:
             raise ValueError(f"{path}: incompatible PCM format")
-        common = fmt
+        source_common = fmt
+        fmt, frames = s16_pcm(fmt, frames)
+        output_fmt = fmt
         parts.append(frames)
         digest.update(name.encode() + repr(fmt).encode() + frames)
     cache = Path(cache) if cache else Path.home() / ".cache/frame-hev"
@@ -668,10 +689,36 @@ def compose_wave(assets, percent, cache=None):
     os.close(fd)
     try:
         with wave.open(temporary, "wb") as target:
-            target.setnchannels(common[0])
-            target.setsampwidth(common[1])
-            target.setframerate(common[2])
+            target.setnchannels(output_fmt[0])
+            target.setsampwidth(output_fmt[1])
+            target.setframerate(output_fmt[2])
             target.writeframes(b"".join(parts))
+        os.replace(temporary, output)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    return output
+
+
+def s16_wave(source, cache=None):
+    """Return a cached signed 16-bit WAV copy of a standalone clip for pw-play."""
+    source = Path(source)
+    fmt, frames = read_pcm(source)
+    fmt, frames = s16_pcm(fmt, frames)
+    cache = Path(cache) if cache else Path.home() / ".cache/frame-hev"
+    cache.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(repr(fmt).encode() + frames).hexdigest()[:24]
+    output = cache / f"clip-{source.stem}-{digest}.wav"
+    if output.exists():
+        return output
+    fd, temporary = tempfile.mkstemp(prefix=".clip-", suffix=".wav", dir=cache)
+    os.close(fd)
+    try:
+        with wave.open(temporary, "wb") as target:
+            target.setnchannels(fmt[0])
+            target.setsampwidth(fmt[1])
+            target.setframerate(fmt[2])
+            target.writeframes(frames)
         os.replace(temporary, output)
     finally:
         if os.path.exists(temporary):
@@ -709,6 +756,12 @@ def charge_audio(source, loop_ms=DEFAULT_CHARGE_LOOP_MS,
     else:
         start_frame_count = 0
         start_frames = b""
+    source_fmt = fmt
+    fmt, hum = s16_pcm(source_fmt, hum)
+    if start_source is not None:
+        _, start_frames = s16_pcm(source_fmt, start_frames)
+    channels, width, rate = fmt
+    frame_bytes = channels * width
     loop_frames = max(1, int(round(rate * loop_ms / 1000)))
     fade_frames = max(0, int(round(rate * fade_ms / 1000)))
     fade_in_frames = (min(int(round(rate * CHARGE_FADE_IN_MS / 1000)),
@@ -734,25 +787,6 @@ def charge_audio(source, loop_ms=DEFAULT_CHARGE_LOOP_MS,
         return 1.0
 
     def chunks():
-        if width == 1:
-            output = bytearray()
-            for frame in range(total_frames):
-                hum_frame = frame - hum_start
-                gain = gain_at(hum_frame) if 0 <= hum_frame < loop_frames else 0.0
-                hum_base = (hum_frame % hum_frame_count) * channels
-                start_base = frame * channels
-                for channel in range(channels):
-                    sample = start_frames[start_base + channel] if start_base < len(start_frames) else 128
-                    if 0 <= hum_frame < loop_frames:
-                        sample = 128 + (sample - 128) + int(round((hum[hum_base + channel] - 128) * gain))
-                    output.append(max(0, min(255, sample)))
-                if len(output) >= chunk_frames * frame_bytes:
-                    yield bytes(output)
-                    output.clear()
-            if output:
-                yield bytes(output)
-            return
-
         hum_samples = array.array("h")
         hum_samples.frombytes(hum)
         if sys.byteorder != "little":
@@ -1309,6 +1343,7 @@ class ActionRunner:
                                    charge_unplug_asset(getattr(self.args, "assets",
                                                                DEFAULT_ASSETS)))
                 cue_fmt, cue_frames = read_pcm(cue_path)
+                cue_fmt, cue_frames = s16_pcm(cue_fmt, cue_frames)
                 if cue_fmt != fmt:
                     raise ValueError(f"{cue_path}: unplug cue must match the charger PCM format")
                 cue = scale_pcm(cue_frames, width, CHARGE_UNPLUG_GAIN)
@@ -1394,9 +1429,10 @@ class ActionRunner:
                     LOG.info("charger: %s sound skipped: queued before resume", kind)
                     continue
                 if kind == "unplug":
-                    path = getattr(self.args, "charge_unplug_file",
-                                   charge_unplug_asset(getattr(self.args, "assets",
-                                                              DEFAULT_ASSETS)))
+                    source = getattr(self.args, "charge_unplug_file",
+                                     charge_unplug_asset(getattr(self.args, "assets",
+                                                                 DEFAULT_ASSETS)))
+                    path = s16_wave(source)
                 elif kind == "full":
                     path = compose_wave(getattr(self.args, "assets", DEFAULT_ASSETS), 100)
                 else:
