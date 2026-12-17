@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch or import the original HEV WAV clips listed in assets/manifest.json."""
+"""Fetch or import the original HEV WAV clips and charger sounds in assets/manifest.json."""
 
 from __future__ import annotations
 
@@ -106,9 +106,12 @@ def acquire_clip(clip: dict, args) -> tuple[str, str, list[str]]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, default=ROOT / "assets" / "manifest.json")
-    parser.add_argument("--output", type=Path, default=ROOT / "assets", help="destination containing fvox/")
-    parser.add_argument("--source-dir", type=Path, help="import from an installed game's valve, sound, or fvox directory")
-    parser.add_argument("--cache-dir", type=Path, action="append", default=[], help="reuse verified clips from DIR/fvox (repeatable)")
+    parser.add_argument("--output", type=Path, default=ROOT / "assets",
+                        help="destination containing fvox/ and items/")
+    parser.add_argument("--source-dir", type=Path,
+                        help="import from an installed game's valve, sound, fvox, or items directory")
+    parser.add_argument("--cache-dir", type=Path, action="append", default=[],
+                        help="reuse verified clips from DIR/fvox and DIR/items (repeatable)")
     parser.add_argument("--offline", action="store_true", help="use local audio only; never download")
     parser.add_argument("--check", action="store_true", help="verify existing files without network access")
     parser.add_argument("--force", action="store_true", help="replace existing files after validation")

@@ -156,12 +156,10 @@ def main() -> None:
                 time.sleep(0.5)
                 sleep_bus.emit(False)  # No event on the watched aux device.
                 read_until("logind: resumed")
-                tap()
-                time.sleep(0.10)
-                tap()  # Resume guard discards these taps.
-                time.sleep(1.1)
-                tap()
-                time.sleep(0.10)
+                tap()  # Resume guard discards this announce gesture.
+                time.sleep(0.6)
+                assert not any("action=announce" in line for line in lines), lines
+                time.sleep(0.6)
                 tap()  # A fresh gesture after the guard must announce.
                 read_until("action=announce")
                 child.terminate()
@@ -169,23 +167,25 @@ def main() -> None:
                 lines.extend(tail.splitlines())
                 assert child.returncode == 0, lines
                 assert sum("action=announce" in line for line in lines) == 1, lines
-                assert not any("action=short" in line or "action=long" in line for line in lines), lines
+                assert not any("action=sleep" in line or "action=power-menu" in line for line in lines), lines
                 print("PASS: private-bus aux resume, wake guard, fresh gesture, and idle shutdown")
                 return
-            # A quick double tap must announce once and suppress native sleep.
+            # A normal single tap announces once and suppresses native sleep.
+            tap()
+            read_until("action=announce")
+            assert not select.select([observer], [], [], 0)[0], "Grab leaked button events"
+            assert not any("action=sleep" in line for line in lines), lines
+            # A quick double tap reaches the sleep action.
             tap()
             time.sleep(0.10)
             tap()
-            read_until("action=announce")
+            read_until("action=sleep")
             time.sleep(0.65)
             assert not select.select([observer], [], [], 0)[0], "Grab leaked button events"
-            assert not any("action=short" in line for line in lines), lines
-            # A normal single tap still reaches the native short-press action.
-            tap()
-            read_until("action=short")
-            # Holding power produces one long action; release must not sleep.
+            # Holding power produces one power-menu action; release must not sleep.
+            time.sleep(0.10)
             emit(1)
-            read_until("action=long")
+            read_until("action=power-menu")
             emit(0)
             time.sleep(0.5)
             child.terminate()
@@ -193,15 +193,15 @@ def main() -> None:
             print(tail, end="")
             lines.extend(tail.splitlines())
             assert sum("action=announce" in x for x in lines) == 1, lines
-            assert sum("action=short" in x for x in lines) == 1, lines
-            assert sum("action=long" in x for x in lines) == 1, lines
+            assert sum("action=sleep" in x for x in lines) == 1, lines
+            assert sum("action=power-menu" in x for x in lines) == 1, lines
             # Closing the daemon's fd restores events to an existing observer.
             tap()
             assert select.select([observer], [], [], 1)[0], "Grab was not released on stop"
             data = os.read(observer, EVENT.size * 32)
             events = [EVENT.unpack_from(data, i) for i in range(0, len(data), EVENT.size)]
             assert any(e[2:] == (1, KEY_POWER, 1) for e in events), events
-            print("PASS: double/single/hold, exclusive delivery, and fail-open release")
+            print("PASS: single/double/hold, exclusive delivery, and fail-open release")
     finally:
         if child and child.poll() is None:
             child.terminate()

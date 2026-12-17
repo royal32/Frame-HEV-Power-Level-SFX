@@ -90,6 +90,45 @@ class PreflightTests(unittest.TestCase):
         self.assert_read_only()
 
 
+class EnvironmentTests(unittest.TestCase):
+    def test_partial_update_preserves_comments_unrelated_settings_and_crlf(self):
+        original = (b"# Keep this heading\r\n"
+                    b"FRAME_HEV_VOLUME=0.23\r\n"
+                    b"FRAME_HEV_SINGLE_ACTION=sleep\r\n"
+                    b"FRAME_HEV_SINGLE_ACTION=sleep\r\n"
+                    b"FRAME_HEV_DOUBLE_ACTION=announce\r\n")
+        updated = installer.update_environment(
+            original, {"single": "announce", "long": "none"})
+        self.assertEqual(updated, (
+            b"# Keep this heading\r\n"
+            b"FRAME_HEV_VOLUME=0.23\r\n"
+            b"FRAME_HEV_SINGLE_ACTION=announce\r\n"
+            b"FRAME_HEV_SINGLE_ACTION=announce\r\n"
+            b"FRAME_HEV_DOUBLE_ACTION=announce\r\n"
+            b"FRAME_HEV_LONG_ACTION=none\n"))
+
+    def test_appends_each_missing_key_and_leaves_other_actions_alone(self):
+        original = b"FRAME_HEV_SINGLE_ACTION=announce\nFRAME_HEV_VOLUME=0.4"
+        updated = installer.update_environment(original, {"double": "sleep"})
+        self.assertEqual(updated, (
+            b"FRAME_HEV_SINGLE_ACTION=announce\n"
+            b"FRAME_HEV_VOLUME=0.4\n"
+            b"FRAME_HEV_DOUBLE_ACTION=sleep\n"))
+
+    def test_read_bindings_uses_last_assignment_and_defaults_old_settings(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "environment"
+            self.assertEqual(installer.read_bindings(path), installer.DEFAULT_BINDINGS)
+            path.write_text(
+                "# FRAME_HEV_SINGLE_ACTION=none\n"
+                "FRAME_HEV_VOLUME=0.3\n"
+                "FRAME_HEV_SINGLE_ACTION=announce\n"
+                "FRAME_HEV_DOUBLE_ACTION='sleep'\n"
+                "FRAME_HEV_SINGLE_ACTION=power-menu\n")
+            self.assertEqual(installer.read_bindings(path), {
+                "single": "power-menu", "double": "sleep", "long": "power-menu"})
+
+
 class FakeHost:
     def __init__(self, *, active=False, enabled=False, stage_failure=None, startup_failure=False):
         self.active = active
@@ -143,13 +182,14 @@ class InstallTests(unittest.TestCase):
         return (home / ".local/share/frame-hev", home / ".config/systemd/user/frame-hev.service",
                 home / ".local/bin/frame-hev", home / ".config/frame-hev/environment")
 
-    def invoke(self, home, host):
+    def invoke(self, home, host, python: "str | None" = "/usr/bin/python3", **kwargs):
         with (mock.patch.object(installer, "preflight"),
+              mock.patch.object(installer, "gtk_python", return_value=python),
               mock.patch.object(installer, "command", side_effect=host.command),
               mock.patch.object(installer, "systemctl", side_effect=host.systemctl),
               contextlib.redirect_stdout(io.StringIO()),
               contextlib.redirect_stderr(io.StringIO())):
-            installer.install(source=ROOT, home=home)
+            installer.install(source=ROOT, home=home, **kwargs)
 
     def seed_old(self, home):
         app, unit, launcher, settings = self.paths(home)
@@ -209,6 +249,72 @@ class InstallTests(unittest.TestCase):
             self.assert_clean_stage(home)
             self.assert_native_untouched(host)
 
+    def test_fresh_install_with_custom_actions_writes_effective_settings(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home, host = Path(temp), FakeHost()
+            self.invoke(home, host, actions={"single": "sleep", "double": "announce"})
+            app, unit, launcher, settings = self.paths(home)
+            text = settings.read_text()
+            self.assertIn("# Bind each gesture to announce, sleep, power-menu, or none.\n", text)
+            self.assertIn("FRAME_HEV_SINGLE_ACTION=sleep\n", text)
+            self.assertIn("FRAME_HEV_DOUBLE_ACTION=announce\n", text)
+            self.assertIn("FRAME_HEV_LONG_ACTION=power-menu\n", text)
+            self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(installer.read_bindings(settings), {
+                "single": "sleep", "double": "announce", "long": "power-menu"})
+            self.assertTrue(host.active)
+            self.assertTrue(host.enabled)
+            self.assert_clean_stage(home)
+            self.assert_native_untouched(host)
+
+    def test_update_with_actions_changes_only_named_bindings_and_preserves_mode(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home, host = Path(temp), FakeHost()
+            self.invoke(home, host)
+            settings = self.paths(home)[3]
+            settings.write_bytes(
+                b"# my settings\n"
+                b"FRAME_HEV_VOLUME=0.23\n"
+                b"FRAME_HEV_SINGLE_ACTION=sleep\n"
+                b"FRAME_HEV_DOUBLE_ACTION=announce\n"
+                b"FRAME_HEV_BUTTON=aux\n")
+            settings.chmod(0o640)
+            self.invoke(home, host, actions={"single": "announce", "long": "none"})
+            text = settings.read_text()
+            self.assertIn("# my settings\n", text)
+            self.assertIn("FRAME_HEV_VOLUME=0.23\n", text)
+            self.assertIn("FRAME_HEV_SINGLE_ACTION=announce\n", text)
+            self.assertIn("FRAME_HEV_DOUBLE_ACTION=announce\n", text)
+            self.assertIn("FRAME_HEV_BUTTON=aux\n", text)
+            self.assertIn("FRAME_HEV_LONG_ACTION=none\n", text)
+            self.assertEqual(settings.stat().st_mode & 0o777, 0o640)
+            self.assertEqual(installer.read_bindings(settings), {
+                "single": "announce", "double": "announce", "long": "none"})
+            self.assertTrue(host.active)
+            self.assertTrue(host.enabled)
+            self.assert_clean_stage(home)
+            self.assert_native_untouched(host)
+
+    def test_startup_failure_restores_modified_bindings(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            self.seed_old(home)
+            settings = self.paths(home)[3]
+            previous = settings.read_bytes(), settings.stat().st_mode & 0o777
+            host = FakeHost(active=True, enabled=True, startup_failure=True)
+            with self.assertRaisesRegex(RuntimeError, "startup failure"):
+                self.invoke(home, host, actions={"single": "announce"})
+            self.assertEqual((settings.read_bytes(), settings.stat().st_mode & 0o777), previous)
+            self.assert_clean_stage(home)
+            self.assert_native_untouched(host)
+
+    def test_invalid_action_is_rejected_before_install_starts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            with self.assertRaisesRegex(ValueError, "unknown gesture action"):
+                self.invoke(home, FakeHost(), actions={"single": "bogus"})
+            self.assertEqual(self.snapshot(home), {})
+
     def test_fetch_or_doctor_failure_leaves_old_installation_running_unchanged(self):
         for phase in ("fetch", "doctor"):
             with self.subTest(phase=phase), tempfile.TemporaryDirectory() as temp:
@@ -253,6 +359,137 @@ class InstallTests(unittest.TestCase):
             self.assertFalse(host.enabled)
             self.assert_clean_stage(home)
             self.assert_native_untouched(host)
+
+    def test_fresh_install_adds_the_menu_panel_and_uninstall_action(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home, host = Path(temp), FakeHost()
+            self.invoke(home, host)
+            desktop = home / ".local/share/applications/frame-hev.desktop"
+            panel = home / ".local/bin/frame-hev-panel"
+            helper = home / ".local/bin/frame-hev-uninstall"
+            entry = desktop.read_text()
+            self.assertIn(f'Exec="{panel}"', entry)
+            self.assertIn(f'Exec="{helper}"', entry)
+            self.assertIn("Actions=uninstall;", entry)
+            self.assertIn("Uninstall Frame HEV…", entry)
+            self.assertEqual(panel.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(helper.stat().st_mode & 0o777, 0o755)
+            self.assertIn('"/usr/bin/python3"', panel.read_text())
+            self.assertTrue((home / ".local/share/frame-hev/frame_hev_panel.py").is_file())
+            self.assertTrue((home / ".local/share/frame-hev/update.py").is_file())
+            self.assertTrue((home / ".local/share/icons/hicolor/scalable/apps/frame-hev.svg").is_file())
+
+    def test_install_without_gtk_keeps_the_service_and_skips_the_menu(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home, host = Path(temp), FakeHost()
+            self.invoke(home, host, python=None)
+            self.assertFalse((home / ".local/share/applications/frame-hev.desktop").exists())
+            self.assertFalse((home / ".local/bin/frame-hev-panel").exists())
+            self.assertTrue((home / ".local/bin/frame-hev").is_file())
+            self.assertTrue(host.active)
+
+
+class UninstallTests(unittest.TestCase):
+    def make_home(self, home):
+        paths = [
+            home / ".local/share/frame-hev/frame_hev.py",
+            home / ".local/share/frame-hev/frame_hev_panel.py",
+            home / ".config/systemd/user/frame-hev.service",
+            home / ".local/bin/frame-hev",
+            home / ".local/bin/frame-hev-panel",
+            home / ".local/bin/frame-hev-uninstall",
+            home / ".local/share/applications/frame-hev.desktop",
+            home / ".local/share/icons/hicolor/48x48/apps/frame-hev.png",
+            home / ".local/share/icons/hicolor/scalable/apps/frame-hev.svg",
+            home / ".config/frame-hev/environment",
+            home / ".cache/frame-hev/10-abc.wav",
+            home / ".cache/frame-hev-uninstall.log",
+        ]
+        for path in paths:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x")
+        stubs, log = home / "stubs", home / "stub.log"
+        stubs.mkdir()
+        for name in ("systemctl", "kbuildsycoca6", "gtk-update-icon-cache", "pgrep"):
+            stub = stubs / name
+            stub.write_text(f'#!/bin/sh\necho "{name} $*" >> "{log}"\nexit 0\n')
+            stub.chmod(0o755)
+        return paths, stubs, log
+
+    def run_uninstaller(self, home, stubs, *arguments):
+        environment = {"HOME": str(home), "PATH": f"{stubs}:/usr/bin:/bin",
+                       "XDG_CACHE_HOME": str(home / ".cache")}
+        return subprocess.run(["bash", str(ROOT / "tools/uninstall.sh"), *arguments],
+                              capture_output=True, text=True, env=environment)
+
+    def test_dry_run_lists_targets_without_removing_anything(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            paths, stubs, _log = self.make_home(home)
+            result = self.run_uninstaller(home, stubs, "--dry-run", "--purge")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("will be removed", result.stdout)
+            self.assertIn(str(home / ".config/frame-hev"), result.stdout)
+            self.assertTrue(all(path.exists() for path in paths))
+            without_purge = self.run_uninstaller(home, stubs, "--dry-run")
+            self.assertNotIn(str(home / ".config/frame-hev"), without_purge.stdout)
+
+    def test_purge_removes_every_installed_surface_and_refreshes_the_menu(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            paths, stubs, log = self.make_home(home)
+            result = self.run_uninstaller(home, stubs, "--purge")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for path in paths:
+                self.assertFalse(path.exists(), str(path))
+            self.assertFalse((home / ".local/share/frame-hev").exists())
+            self.assertFalse((home / ".config/frame-hev").exists())
+            self.assertFalse((home / ".cache/frame-hev").exists())
+            calls = log.read_text()
+            self.assertIn("kbuildsycoca6 --noincremental", calls)
+            self.assertIn("gtk-update-icon-cache", calls)
+            self.assertIn("systemctl --user stop frame-hev.service", calls)
+
+    def test_without_purge_keeps_settings_and_cached_audio(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            _paths, stubs, _log = self.make_home(home)
+            result = self.run_uninstaller(home, stubs)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((home / ".config/frame-hev/environment").is_file())
+            self.assertTrue((home / ".cache/frame-hev/10-abc.wav").is_file())
+            self.assertFalse((home / ".local/share/frame-hev").exists())
+
+    def test_desktop_shortcut_is_removed_only_when_it_is_ours(self):
+        for link in (True, False):
+            with self.subTest(symlink=link), tempfile.TemporaryDirectory() as temp:
+                home = Path(temp)
+                _paths, stubs, _log = self.make_home(home)
+                desktop = home / "Desktop"
+                desktop.mkdir()
+                shortcut = desktop / "frame-hev.desktop"
+                if link:
+                    shortcut.symlink_to(home / ".local/share/applications/frame-hev.desktop")
+                else:
+                    shortcut.write_text("a shortcut the user made")
+                result = self.run_uninstaller(home, stubs, "--purge")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if link:
+                    self.assertFalse(shortcut.is_symlink())
+                else:
+                    self.assertTrue(shortcut.is_file())
+
+
+class MainTests(unittest.TestCase):
+    def test_action_flags_are_forwarded_to_install(self):
+        with (mock.patch.object(installer, "install") as install,
+              mock.patch.object(installer.sys, "argv", ["install.py",
+                                                       "--single-action", "announce",
+                                                       "--double-action", "sleep",
+                                                       "--long-action", "none"])):
+            self.assertEqual(installer.main(), 0)
+        install.assert_called_once_with(offline=False, source_dir=None, actions={
+            "single": "announce", "double": "sleep", "long": "none"})
 
 
 if __name__ == "__main__":

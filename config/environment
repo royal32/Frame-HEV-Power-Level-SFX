@@ -4,3 +4,38 @@ FRAME_HEV_BUTTON=power
 FRAME_HEV_VOLUME=0.65
 # Maximum gap between the first release and the second press.
 FRAME_HEV_DOUBLE_TAP_MS=350
+# Hold this long for the long-press gesture.
+FRAME_HEV_LONG_HOLD_MS=1000
+# Bind each gesture to announce, sleep, power-menu, or none.
+FRAME_HEV_SINGLE_ACTION=announce
+FRAME_HEV_DOUBLE_ACTION=sleep
+FRAME_HEV_LONG_ACTION=power-menu
+# Announce automatically while discharging as the battery passes these levels.
+# Comma-separated percentages, or "off". Each level speaks once per discharge.
+FRAME_HEV_THRESHOLDS=20,10,5
+# Seconds between battery checks for those automatic announcements.
+FRAME_HEV_THRESHOLD_POLL=120
+# Master switch for warning beeps before battery announcements.
+FRAME_HEV_BEEPS=on
+# HEV warning beeps: one for a normal announcement, two at full charge, and
+# three at or below this percentage while discharging. While charging, low
+# readings use the normal single beep. Use "off" here or above to disable them.
+FRAME_HEV_BEEP_THRESHOLD=20
+# Master switch for charger audio: plug-in beeps and hum, unplug cue, and the
+# full-charge announcement. Set to off to disable all three.
+FRAME_HEV_CHARGE_SOUND=on
+# Play the charger-off cue when external power disconnects.
+FRAME_HEV_CHARGE_UNPLUG_SOUND=on
+# Announce "Power level is one hundred percent" once when a connected battery
+# finishes charging. Plugging in an already-full headset stays quiet.
+FRAME_HEV_CHARGE_FULL_SOUND=on
+# Total hum length in milliseconds. With the default fade, the fade-out begins
+# as soon as the 250 ms fade-in under the start cue finishes.
+FRAME_HEV_CHARGE_LOOP_MS=5000
+# Fade-out length in milliseconds, shortened if needed to finish with the loop.
+# Set to 0 to keep the hum at full volume until the loop ends.
+FRAME_HEV_CHARGE_FADE_MS=5000
+# Which gauge to follow: kernel (the OS level the headset shuts down on),
+# steamvr (the percentage Steam displays), auto (SteamVR, then kernel), or
+# lowest (read both, take the lower one so warnings are never late).
+FRAME_HEV_BATTERY_SOURCE=kernel

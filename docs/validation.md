@@ -221,3 +221,200 @@ not measurements of headset-wide CPU use, physical CPU wakeups, or battery
 runtime. Physical power-mode sleep/wake was user-confirmed. Aux resume remains
 verified through virtual input and private-bus signals, rather than a physical
 aux test. The published v0.1.2 assets were not replaced.
+
+## Custom gesture bindings
+
+Validated on the development Deck and the Frame on December 15, 2026.
+
+- All 88 Python tests pass on both hosts. New coverage includes gesture-to-action
+  mapping, custom action validation, environment-file merging, permission and
+  comment preservation, and installer rollback after a failed startup.
+- `tools/smoke_input.py` passed on the Frame with the fork defaults: single tap
+  announced, double tap selected sleep, and hold selected the power menu. Actions
+  were dry-run on a virtual device.
+- A second virtual-input run used explicit
+  `--single-action sleep --double-action announce --long-action power-menu`
+  overrides and recorded the reversed mapping exactly once, with no physical
+  power events.
+- `bash -n install.sh`, `py_compile`, and `git diff --check` pass. Windows
+  PowerShell argument forwarding was reviewed but not executed on Windows.
+- Not yet checked: a real Frame install/update with action flags, and physical
+  power-button presses using custom bindings. The release version was not bumped
+  and no package was published.
+
+## Battery thresholds and panel (v0.2.0)
+
+Tested on the Frame on November 2, 2026, SteamOS 0.4.3, aarch64.
+
+- All 111 tests pass. New coverage: threshold parsing, arming on the first
+  reading, one announcement per level per discharge, re-arming two points
+  above a level, charging crossings that stay armed, a poll that passes
+  several levels, the monitor's failure handling, kernel/SteamVR/lowest gauge
+  selection, settings validation and in-place rendering, the updater's version,
+  checksum, extraction, and JSON paths, and the uninstaller's full surface.
+- The installed service armed at the live reading and logged
+  `thresholds armed at percent=... levels=20,10,5`. At 20% it logged
+  `threshold=20 percent=17 source=kernel action=announce` followed by
+  `power_level_is seventeen percent`; the poll caught the level at 17 because
+  the battery was draining quickly. A manual announcement and a physical
+  double tap were user-confirmed. The 20% sound itself was not heard, while
+  SteamVR was re-initialising its audio device.
+- SteamVR's HMD percentage read 50-54% while UPower and the kernel read 46-49%
+  in the same checks. Thresholds therefore follow the kernel gauge by default;
+  `steamvr` matches Steam's display and `lowest` reads both.
+- Idle measurement with `tools/measure_idle.py --seconds 60` on a virtual
+  button: 0 CPU seconds, 0% of one core, 0 context switches, 4 threads. The
+  fourth thread is the threshold poller; with the kernel gauge it wakes only
+  every 120 seconds. `steamvr` and `lowest` add one OpenVR probe child per poll.
+- The panel was checked headlessly: battery and source labels, service switch
+  stop and start, the settings dialog and its save against a temporary
+  settings file, and the update check (installed 0.2.0 against upstream 0.1.2).
+- Not verified: a threshold announcement heard end to end; the FrameDrop
+  package for this fork (needs a Windows PC); graphical uninstall on a live
+  desktop.
+
+### Polling cost
+
+Measured on the Frame on November 2, 2026 with the installed code:
+
+- A kernel read is a sysfs scan: 0.9 ms of CPU per poll. At the 120 s default
+  that is under 0.001% of one core; at 30 s it is under 0.003%.
+- A SteamVR probe is a short-lived Python process: 115 ms CPU and 139 ms wall
+  on average. `auto`, `steamvr`, and `lowest` spawn one per threshold poll.
+  At 120 s that is 3.5 CPU-seconds per hour (0.1% of one core); at 30 s it is
+  13.8 CPU-seconds per hour (0.38%). The kernel default never spawns it.
+- The panel reads both gauges in one pass, so a 30 s refresh costs one probe
+  while the window is open, not two.
+- The threshold thread adds one wakeup per interval and no measurable CPU when
+  polling the kernel: `tools/measure_idle.py --seconds 60` reports 0 CPU
+  seconds and 0 context switches with four threads.
+
+The 50% level fired at exactly 50% at 16:57:19 on November 2, `source=kernel`,
+five minutes after a restart at 56% armed it.
+
+With the interval at 120 s, the 50% level fired at 49% at 17:55:37 on November
+2, after arming at 53%. The poll landed one point below the level and still
+announced it.
+
+The 20% level first fired at 18% at 06:09:24 on December 15, 2026 with the
+default 120 s poll: `threshold=20 percent=18 source=kernel action=announce`
+announced `power_level_is eighteen percent`. This is expected for poll-based
+thresholds: the configured level is the trigger, while the spoken number is the
+current reading on the first check at or below it.
+
+## Combined gesture bindings and fork features
+
+Validated on the Deck and the Frame on December 15, 2026.
+
+- Merged the `variablefate` fork's 0.2.0 features — automatic thresholds, the
+  status panel, update checks, uninstaller, and release packaging — with the
+  customizable gesture bindings.
+- All 135 Python tests pass on both hosts. Installer coverage includes action
+  merging and rollback alongside the panel, menu, updater, and uninstall paths.
+- `tools/smoke_input.py` passed on the Frame with the fork defaults: single tap
+  announced, double tap selected sleep, and hold selected the power menu. The
+  private-bus aux resume smoke test also passed.
+- Automatic threshold announcements dispatch the `announce` action directly,
+  so they do not depend on, or get remapped by, the configured power gestures.
+- Source and FrameDrop release builds include the panel, updater, desktop entry,
+  and icon. The FrameDrop manifest points at this fork's releases by default.
+- Not yet checked: a live Frame install or update of the combined branch,
+  physical power-button presses with custom bindings, and a published release.
+
+## Configurable charging-station sound
+
+Validated on the Deck and Frame on December 15, 2026.
+
+- All 163 Python tests pass on both hosts. New coverage includes line-power
+  `online` detection at 100% (`Full`), battery-status fallback, false-to-true
+  plug transitions without a startup sound, true-to-false unplug transitions,
+  full-charge arming after a below-100% reading, latching across repeated
+  99/100 gauge fluctuations until disconnect, coalesced UPower changes, a
+  failed UPower subscription falling back to polling, raw streamed generation
+  for 8-bit and 16-bit PCM, mixing the charger start cue under a hum fade-in,
+  delaying the hum until the cue is nearly finished, total-loop timing,
+  immediate fade-out when the fade covers the loop, matching PCM formats,
+  fade disable, no generated charger files, bounded effect submission,
+  cancellation when the charger disconnects, the full-charge phrase, the
+  unplug cue, dry-run behavior, and the dedicated streaming/event workers.
+  The persistent-session additions cover idle priming, the same-stream off
+  cue with playback gain, real-time paced writes, unbuffered pipe cleanup,
+  rapid replug, and skipping a queued plug after power is lost again.
+- A clean fetch downloaded and verified all 37 clips, including the charger
+  loop, start cue, and charger-off cue. The real `items/suitcharge1.wav` asset
+  is 22,974 bytes, 22,731 frames, unsigned 8-bit mono 11025 Hz, SHA-256
+  `90e3f34e5ac1bf0fbff37eed4ada54aaa7f694bbe97af7e2951369b876ca3d0f`.
+  The real `items/suitchargeok1.wav` start cue is 16,412 bytes, 16,285 frames,
+  the same PCM format, SHA-256
+  `00baad51adaa3f5d6664e85ae5442221db6818bfd85124c164324d22f6723ab2`.
+  The charger-off cue is 6,724 bytes, 6,597 frames (0.60 s), the same PCM
+  format, SHA-256
+  `1a9c2476160f1eb86a89a120210a68a2c399a6053a03cc24abfdcb78b4440b61`.
+  With the 5000 ms loop and 5000 ms fade defaults, the streamed sequence is
+  68,654 frames (6.227 s): the 16,285-frame start cue stays at full volume, the
+  hum starts 2,756 frames before the cue ends and fades in under its tail, and
+  the fade-out begins at the end of the fade-in and runs for 52,369 frames.
+  The final sample is the 8-bit silence value (128). A 0 ms fade keeps the hum
+  at full volume through the loop end.
+- A raw `pw-play --raw --format=u8 --rate=11025 --channels=1 --volume=0 -`
+  run on the Frame consumed the full 68,654-byte generated stream and exited
+  0. This verifies the streaming command and format before the audible replay.
+- The unplug cue is written into the already-open charger stream instead of
+  stopping one player and starting another. While the off cue is enabled, a
+  service started while already plugged in opens the same stream and leaves it
+  idle, so the first unplug does not pay a new player's connection cost. The
+  cue is boosted 1.8x at playback because the original clip's first ~200 ms is
+  much quieter than the hum. The charger loop and off cue must share a PCM
+  format; startup and `doctor` both check that. The full-charge sound assembles
+  the existing `power_level_is`, `onehundred`, and `percent` voice clips and
+  fires once per connected session, only after the battery has been observed
+  below 100%. An already-full headset stays quiet at plug-in, and repeated
+  99/100 gauge fluctuations cannot replay the phrase until the charger is
+  disconnected and reconnected.
+- Deployed with `bash install.sh --host frame`. The installer fetched the new
+  charger-off clip (36 cached, 1 downloaded), the live settings were preserved
+  (`350` ms double tap, `1500` ms hold, volume `0.65`, charger sound on with
+  `5000` ms loop and fade), and `frame-hev doctor` reports `ok: true` with
+  `"streamed": true`, unplug and full-charge audio enabled, and the 100% phrase
+  `power_level_is onehundred percent`. The service restarted cleanly.
+- The persistent-stream build was deployed at 05:37 with the live `350` ms
+  double tap, `1500` ms hold, volume `0.65`, and charger settings preserved.
+  `frame-hev doctor` reports `ok: true`, `"streamed": true`, all three charger
+  paths enabled, and matching PCM. At volume 0 on the Frame audio stack, an
+  unplug from a primed idle stream completed in 0.624 s (the 0.598 s cue plus
+  about 26 ms), and an unplug one second into a hum completed in 0.786 s (the
+  cue plus about 0.19 s), with no playback warnings. A rapid unplug/replug
+  logged the off cue followed by a fresh plug session. The user confirmed the
+  hand-off through the headset: unplugging during and after the hum now feels
+  immediate, and the boosted cue is clearly audible. Physical runs at 05:43:02
+  and 05:43:07 logged `external power disconnected` followed by `playing
+  unplug sound`; replugs at 05:43:04 and 05:43:10 started fresh plug sessions.
+  No playback warnings were logged.
+- Plug detection reads line-power `online`, not battery `status=Charging`, so
+  a charger connected at 100% still triggers. UPower
+  `PropertiesChanged` wakes the input loop; a five-second sysfs check is the
+  fallback. Starting the service while already connected does not play the
+  effect.
+- `python3 -m py_compile`, `git diff --check`, and `bash -n install.sh` pass.
+  No package was published.
+- The physical streamed plug sequence was replayed on the Frame and confirmed
+  through the headset. Unplug/replug runs at 05:09 and 05:15 logged the
+  charger-off cue and new plug sequences with no playback warnings. The
+  full-charge event fired at 05:13:19 when the kernel gauge reached 100%
+  (`Full`): the log recorded `battery reached full while connected` and
+  `playing full sound`, and the user heard the 100% phrase. A second charge
+  from 99% after the 05:15 replug fired the phrase again at 05:15:45, while a
+  05:16 restart at 100% stayed silent as intended.
+- The final build was deployed at 05:13 with the same live settings, and
+  `doctor` again reports `ok: true`, the plug, start, unplug, and full-charge
+  paths, and `"streamed": true`. A direct run of the installed module at
+  volume 0 started the hum, called the unplug path after one second, stopped
+  the hum, played the off cue, and produced no warning. The user reported the
+  quick cutoff working; the cancellation path is also covered by the automated
+  tests.
+- On a live 100% charge, repeated 99/100 gauge wiggles replayed the full-charge
+  phrase every 15–30 seconds (logs from 14:46–14:52). The transition now
+  latches in `notified` until disconnect, so the phrase plays at most once per
+  connected session; the 163-test suite covers the jitter and replug behavior.
+  The fixed build was installed on the Frame at 14:53 with live settings
+  preserved, the service active, and `doctor` reporting `ok: true`.
