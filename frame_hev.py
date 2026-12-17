@@ -187,13 +187,17 @@ def parse_beep_threshold(value):
     return level
 
 
-def announcement_beeps(percent, threshold, enabled=True):
-    """Return the warning beep count: 3 low, 2 full, 1 normal, 0 disabled."""
+def announcement_beeps(percent, threshold, enabled=True, charging=False):
+    """Return the warning beep count: 3 low, 2 full, 1 normal, 0 disabled.
+
+    The three-beep low-battery warning is reserved for discharging. While the
+    battery reports Charging, a low reading still gets the normal one beep.
+    """
     if not enabled or threshold is None:
         return 0
     if not 0 <= percent <= 100:
         raise ValueError("battery percentage must be between 0 and 100")
-    if percent <= threshold:
+    if percent <= threshold and not charging:
         return 3
     if percent == 100:
         return 2
@@ -1416,9 +1420,11 @@ class ActionRunner:
                 if action == "announce":
                     source, percent = read_battery()
                     label = source if isinstance(source, str) else "kernel"
-                    beeps = announcement_beeps(percent, self.beep_threshold, self.beeps_enabled)
-                    LOG.info("gesture=%s action=announce percent=%s source=%s phrase=%s beeps=%s",
-                             gesture, percent, label, " ".join(phrase(percent)), beeps)
+                    charging = read_charging() is True
+                    beeps = announcement_beeps(percent, self.beep_threshold, self.beeps_enabled,
+                                               charging=charging)
+                    LOG.info("gesture=%s action=announce percent=%s source=%s charging=%s phrase=%s beeps=%s",
+                             gesture, percent, label, charging, " ".join(phrase(percent)), beeps)
                     path = compose_wave(self.args.assets, percent, beeps=beeps)
                     self.execute(["pw-play", f"--volume={self.args.volume}", str(path)], 30, marker)
                 else:
@@ -2044,9 +2050,11 @@ def main(argv=None):
         else:
             percent = args.percent if args.percent is not None else read_battery()[1]
             words = phrase(percent)
-            beeps = announcement_beeps(percent, args.beep_threshold, args.beeps)
-            LOG.info("action=announce percent=%s phrase=%s beeps=%s",
-                     percent, " ".join(words), beeps)
+            charging = read_charging() is True
+            beeps = announcement_beeps(percent, args.beep_threshold, args.beeps,
+                                       charging=charging)
+            LOG.info("action=announce percent=%s charging=%s phrase=%s beeps=%s",
+                     percent, charging, " ".join(words), beeps)
             if args.dry_run:
                 print(json.dumps({"percent": percent, "phrase": words, "beeps": beeps}))
             else:

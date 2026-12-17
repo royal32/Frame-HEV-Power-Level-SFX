@@ -1169,11 +1169,15 @@ class RuntimeSafetyTests(unittest.TestCase):
         self.assertTrue(runner.steam.empty())
 
     def test_announcements_get_warning_beeps_by_battery_state(self):
-        cases = ((20, 21, 1, True), (20, 20, 3, True), (20, 0, 3, True),
-                 ("off", 10, 0, True), (None, 15, 3, True), (20, 100, 2, True),
-                 (15, 16, 1, True), (20, 10, 0, False))
-        for threshold, percent, expected, enabled in cases:
-            with self.subTest(threshold=threshold, percent=percent, enabled=enabled):
+        cases = ((20, 21, 1, True, False), (20, 20, 3, True, False),
+                 (20, 0, 3, True, False), ("off", 10, 0, True, False),
+                 (None, 15, 3, True, False), (20, 100, 2, True, False),
+                 (15, 16, 1, True, False), (20, 10, 0, False, False),
+                 (20, 20, 1, True, True), (20, 0, 1, True, True),
+                 (20, 100, 2, True, True))
+        for threshold, percent, expected, enabled, charging in cases:
+            with self.subTest(threshold=threshold, percent=percent,
+                              enabled=enabled, charging=charging):
                 args = SimpleNamespace(button="power", dry_run=False,
                                        assets=Path("/assets/fvox"), volume=0.65,
                                        beeps=enabled)
@@ -1186,6 +1190,7 @@ class RuntimeSafetyTests(unittest.TestCase):
                       mock.patch.object(hev, "stale_action", return_value=False),
                       mock.patch.object(hev, "preparing_for_sleep", return_value=False),
                       mock.patch.object(hev, "read_battery", return_value=("test", percent)),
+                      mock.patch.object(hev, "read_charging", return_value=charging),
                       mock.patch.object(hev, "compose_wave",
                                         return_value=Path("/phrase.wav")) as compose,
                       mock.patch.object(runner, "execute") as execute,
@@ -1393,11 +1398,15 @@ class ThresholdTests(unittest.TestCase):
         self.assertEqual(hev.announcement_beeps(10, None), 0)
         self.assertEqual(hev.announcement_beeps(20, 20, False), 0)
         self.assertEqual(hev.announcement_beeps(100, 20, False), 0)
+        self.assertEqual(hev.announcement_beeps(20, 20, charging=True), 1)
+        self.assertEqual(hev.announcement_beeps(0, 20, charging=True), 1)
+        self.assertEqual(hev.announcement_beeps(100, 20, charging=True), 2)
         with self.assertRaises(ValueError):
             hev.announcement_beeps(101, 20)
 
     def test_announce_command_applies_beep_settings_and_reports_them(self):
-        with mock.patch.dict(os.environ, {}, clear=True):
+        with (mock.patch.dict(os.environ, {}, clear=True),
+              mock.patch.object(hev, "read_charging", return_value=False)):
             args = hev.parser().parse_args(["announce"])
             self.assertEqual(args.beep_threshold, 20)
             self.assertTrue(args.beeps)
@@ -1407,6 +1416,7 @@ class ThresholdTests(unittest.TestCase):
             self.assertEqual(json.loads(output.getvalue()),
                              {"percent": 20, "phrase": hev.phrase(20), "beeps": 3})
         with (mock.patch.dict(os.environ, {"FRAME_HEV_BEEP_THRESHOLD": "15"}, clear=True),
+              mock.patch.object(hev, "read_charging", return_value=False),
               mock.patch.object(hev, "compose_wave", return_value=Path("/phrase.wav")) as compose,
               mock.patch.object(hev.subprocess, "run") as run):
             self.assertEqual(hev.main(["announce", "--percent", "16"]), 0)
@@ -1414,16 +1424,25 @@ class ThresholdTests(unittest.TestCase):
             run.assert_called_once_with(["pw-play", "--volume=0.65", "/phrase.wav"],
                                         check=True, timeout=30)
         with (mock.patch.dict(os.environ, {"FRAME_HEV_BEEP_THRESHOLD": "off"}, clear=True),
+              mock.patch.object(hev, "read_charging", return_value=False),
               mock.patch.object(hev, "compose_wave", return_value=Path("/phrase.wav")) as compose,
               mock.patch.object(hev.subprocess, "run")):
             self.assertEqual(hev.main(["announce", "--percent", "5"]), 0)
             compose.assert_called_once_with(hev.DEFAULT_ASSETS, 5, beeps=0)
         with (mock.patch.dict(os.environ, {"FRAME_HEV_BEEPS": "off"}, clear=True),
+              mock.patch.object(hev, "read_charging", return_value=False),
               mock.patch.object(hev, "compose_wave", return_value=Path("/phrase.wav")) as compose,
               mock.patch.object(hev.subprocess, "run")):
             self.assertEqual(hev.main(["announce", "--percent", "20"]), 0)
             compose.assert_called_once_with(hev.DEFAULT_ASSETS, 20, beeps=0)
         with (mock.patch.dict(os.environ, {}, clear=True),
+              mock.patch.object(hev, "read_charging", return_value=True),
+              mock.patch.object(hev, "compose_wave", return_value=Path("/phrase.wav")) as compose,
+              mock.patch.object(hev.subprocess, "run")):
+            self.assertEqual(hev.main(["announce", "--percent", "20"]), 0)
+            compose.assert_called_once_with(hev.DEFAULT_ASSETS, 20, beeps=1)
+        with (mock.patch.dict(os.environ, {}, clear=True),
+              mock.patch.object(hev, "read_charging", return_value=False),
               mock.patch.object(hev, "compose_wave", return_value=Path("/phrase.wav")) as compose,
               mock.patch.object(hev.subprocess, "run")):
             self.assertEqual(hev.main(["announce", "--beeps", "off", "--percent", "100"]), 0)

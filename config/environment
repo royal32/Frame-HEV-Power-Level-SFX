@@ -18,7 +18,8 @@ FRAME_HEV_THRESHOLD_POLL=120
 # Master switch for warning beeps before battery announcements.
 FRAME_HEV_BEEPS=on
 # HEV warning beeps: one for a normal announcement, two at full charge, and
-# three at or below this percentage. Use "off" here or above to disable them.
+# three at or below this percentage while discharging. While charging, low
+# readings use the normal single beep. Use "off" here or above to disable them.
 FRAME_HEV_BEEP_THRESHOLD=20
 # Master switch for charger audio: plug-in beeps and hum, unplug cue, and the
 # full-charge announcement. Set to off to disable all three.

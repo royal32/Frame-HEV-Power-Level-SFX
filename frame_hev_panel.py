@@ -421,7 +421,7 @@ class Panel(Gtk.Window):
         beep = Gtk.SpinButton.new_with_range(1, 99, 1)
         beep.set_value(configured_beep or 20)
         beep.set_sensitive(configured_beeps)
-        beep.set_tooltip_text("Use three warning beeps at or below this level; full charge gets two, other announcements one")
+        beep.set_tooltip_text("Use three warning beeps at or below this level while discharging; full charge gets two, other announcements one")
         row("Low-battery 3-beep at or below", beep, Gtk.Label(label="%"))
 
         def toggle_beeps(_switch, active):
